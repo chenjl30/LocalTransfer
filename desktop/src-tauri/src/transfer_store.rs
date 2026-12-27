@@ -50,15 +50,29 @@ struct TransferMeta {
 
 impl TransferMeta {
     fn remaining_bytes(&self) -> u64 {
-        let mut remaining = 0u64;
-        for index in 0..self.total_chunks {
-            if !self.completed_chunks.contains(&index) {
+        let mut completed_bytes = 0u64;
+        for &index in &self.completed_chunks {
+            if index < self.total_chunks {
                 let offset = index.saturating_mul(self.chunk_size);
                 let chunk_len = self.file_size.saturating_sub(offset).min(self.chunk_size);
-                remaining = remaining.saturating_add(chunk_len);
+                completed_bytes = completed_bytes.saturating_add(chunk_len);
             }
         }
-        remaining
+        self.file_size.saturating_sub(completed_bytes)
+    }
+
+    fn missing_chunk_count(&self) -> u64 {
+        let valid_completed = self
+            .completed_chunks
+            .range(..self.total_chunks)
+            .count() as u64;
+        self.total_chunks.saturating_sub(valid_completed)
+    }
+
+    fn required_additional_space(&self, existing_part_len: u64) -> u64 {
+        let remaining_chunks_bytes = self.remaining_bytes();
+        let unallocated_bytes = self.file_size.saturating_sub(existing_part_len);
+        remaining_chunks_bytes.min(unallocated_bytes)
     }
 }
 
@@ -105,6 +119,11 @@ pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf, StoreError> {
         if is_windows_reserved_name(segment) {
             return Err(StoreError::InvalidPath(format!(
                 "reserved Windows device name rejected: {segment}"
+            )));
+        }
+        if segment.eq_ignore_ascii_case(TMP_DIR_NAME) {
+            return Err(StoreError::InvalidPath(format!(
+                "internal staging directory segment rejected: {segment}"
             )));
         }
         clean.push(segment);
@@ -299,8 +318,9 @@ impl TransferStore {
                 )));
             }
 
-            let remaining = meta.remaining_bytes();
-            check_available_space(&self.save_dir, remaining)?;
+            let existing_part_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+            let required_space = meta.required_additional_space(existing_part_len);
+            check_available_space(&self.save_dir, required_space)?;
 
             meta.updated_at_secs = unix_now_secs();
             write_meta_atomic(&meta_path, &meta)?;
@@ -417,11 +437,11 @@ impl TransferStore {
 
         let meta = read_meta(&meta_path)?;
 
-        let missing = (0..meta.total_chunks)
-            .filter(|i| !meta.completed_chunks.contains(i))
-            .count();
+        let missing = meta.missing_chunk_count();
         if missing > 0 {
-            return Err(StoreError::IncompleteTransfer { missing });
+            return Err(StoreError::IncompleteTransfer {
+                missing: usize::try_from(missing).unwrap_or(usize::MAX),
+            });
         }
 
         let part_len = fs::metadata(&part_path)?.len();
@@ -664,6 +684,10 @@ mod tests {
             "dir/CON.txt",
             "dir/file?.txt",
             "dir/trailing.",
+            ".localtransfer-tmp/foo.meta.json",
+            ".localtransfer-tmp/foo.part",
+            ".LOCALTRANSFER-TMP/evil.bin",
+            "nested/.localtransfer-tmp/foo.part",
         ];
         for bad in bad_paths {
             assert!(
@@ -943,5 +967,55 @@ mod tests {
         fs::write(&large, &bytes).expect("write large tail");
         let large_fp_tail = compute_quick_fingerprint(&large).expect("fp large tail");
         assert_ne!(large_fp1, large_fp_tail);
+    }
+
+    #[test]
+    fn test_resume_space_calculation_bounds_by_existing_part_len() {
+        let mut completed = BTreeSet::new();
+        completed.insert(2); // Last chunk written out of order (8 bytes)
+
+        let meta = TransferMeta {
+            transfer_id: "tx_space_001".to_string(),
+            file_name: "big.bin".to_string(),
+            relative_path: "big.bin".to_string(),
+            file_size: 40,
+            chunk_size: 16,
+            total_chunks: 3,
+            file_sha256: None,
+            completed_chunks: completed,
+            updated_at_secs: 0,
+        };
+
+        // Chunks 0 (16B) + 1 (16B) are uncompleted = 32B remaining
+        assert_eq!(meta.remaining_bytes(), 32);
+        // When .part is empty (0B allocated), full remaining bytes are needed
+        assert_eq!(meta.required_additional_space(0), 32);
+        // When NTFS already zero-extended .part to full file_size (40B), 0 extra bytes are needed
+        assert_eq!(meta.required_additional_space(40), 0);
+        // When .part is partially allocated (e.g. 24B), required space is bounded by file_size - 24 = 16B
+        assert_eq!(meta.required_additional_space(24), 16);
+    }
+
+    #[test]
+    fn test_remaining_bytes_and_missing_count_are_o_completed_for_huge_total_chunks() {
+        let mut completed = BTreeSet::new();
+        completed.insert(0);
+        completed.insert(9_999_999_999);
+        completed.insert(10_000_000_000); // Out-of-range index must be ignored
+
+        let meta = TransferMeta {
+            transfer_id: "tx_huge_chunks".to_string(),
+            file_name: "huge.bin".to_string(),
+            relative_path: "huge.bin".to_string(),
+            file_size: 10_000_000_000,
+            chunk_size: 1,
+            total_chunks: 10_000_000_000,
+            file_sha256: None,
+            completed_chunks: completed,
+            updated_at_secs: 0,
+        };
+
+        assert_eq!(meta.remaining_bytes(), 9_999_999_998);
+        assert_eq!(meta.missing_chunk_count(), 9_999_999_998);
     }
 }
