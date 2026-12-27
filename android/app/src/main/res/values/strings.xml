@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LocalTransfer</string>
+    <string name="share_receiver_label">发送到 LocalTransfer</string>
+    <string name="tile_send_clipboard">发送剪贴板</string>
+    <string name="service_channel_name">后台传输服务</string>
+    <string name="service_channel_desc">保持局域网发现、文件接收与剪贴板同步运行</string>
+    <string name="events_channel_name">文件与剪贴板通知</string>
+    <string name="events_channel_desc">接收完成提醒与剪贴板快捷复制</string>
+    <string name="notif_service_title">LocalTransfer 后台接收运行中</string>
+    <string name="notif_service_text">正在监听局域网设备与文件传输</string>
+    <string name="notif_action_send_clipboard">发送剪贴板</string>
+    <string name="notif_action_stop">停止服务</string>
+    <string name="notif_action_copy">复制</string>
+</resources>

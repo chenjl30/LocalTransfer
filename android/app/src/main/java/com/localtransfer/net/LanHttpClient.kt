@@ -30,12 +30,52 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.Closeable
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Pure-JVM random-access data source for chunked file transfers.
+ * Enables zero-copy streaming from both java.io.File and Android ParcelFileDescriptor FileChannel.
+ */
+interface ChunkDataSource : Closeable {
+    val fileName: String
+    val fileSize: Long
+    fun readAt(offset: Long, length: Int): ByteArray
+    fun sha256Hex(): String
+    fun quickFingerprint(): String
+    override fun close() {}
+}
+
+class FileChunkDataSource(private val file: File) : ChunkDataSource {
+    override val fileName: String = file.name.ifEmpty {
+        throw IOException("File has empty name: ${file.absolutePath}")
+    }
+
+    override val fileSize: Long = run {
+        if (!file.isFile) {
+            throw IOException("File does not exist or is not a regular file: ${file.absolutePath}")
+        }
+        file.length()
+    }
+
+    override fun readAt(offset: Long, length: Int): ByteArray {
+        val buf = ByteArray(length)
+        RandomAccessFile(file, "r").use { raf ->
+            raf.seek(offset)
+            raf.readFully(buf)
+        }
+        return buf
+    }
+
+    override fun sha256Hex(): String = TransferHashing.sha256FileHex(file)
+
+    override fun quickFingerprint(): String = TransferHashing.computeQuickFingerprint(file)
+}
 
 class TransferControl {
     private enum class ControlState { ACTIVE, PAUSED, CANCELLED }
@@ -139,18 +179,52 @@ class LanHttpClient(private val identity: TlsIdentity) {
             throw ClientException.CancelledException()
         }
 
-        val fileMeta = withContext(Dispatchers.IO) {
-            if (!file.isFile) {
+        val source = withContext(Dispatchers.IO) {
+            try {
+                FileChunkDataSource(file)
+            } catch (e: IOException) {
                 throw ClientException.NetworkException(
-                    "File does not exist or is not a regular file: ${file.absolutePath}"
+                    e.message ?: "Failed to open file: ${file.absolutePath}",
+                    e
                 )
             }
-            val name = file.name.ifEmpty {
-                throw ClientException.NetworkException("File has empty name: ${file.absolutePath}")
+        }
+        return source.use {
+            sendDataSource(
+                host = host,
+                port = port,
+                expectedServerFp = expectedServerFp,
+                source = it,
+                relativePath = relativePath,
+                control = control,
+                onProgress = onProgress
+            )
+        }
+    }
+
+    suspend fun sendDataSource(
+        host: String,
+        port: Int,
+        expectedServerFp: String,
+        source: ChunkDataSource,
+        relativePath: String,
+        control: TransferControl = TransferControl(),
+        onProgress: (SendProgress) -> Unit = {}
+    ): String {
+        if (!control.awaitIfPaused()) {
+            throw ClientException.CancelledException()
+        }
+
+        val fileMeta = withContext(Dispatchers.IO) {
+            val name = source.fileName.ifEmpty {
+                throw ClientException.NetworkException("Data source has empty file name")
             }
-            val size = file.length()
+            val size = source.fileSize
+            if (size < 0L) {
+                throw ClientException.NetworkException("Data source has negative file size: $size")
+            }
             val fp = try {
-                TransferHashing.computeQuickFingerprint(file)
+                source.quickFingerprint()
             } catch (e: IOException) {
                 throw ClientException.NetworkException("Failed to fingerprint file: ${e.message}", e)
             }
@@ -273,7 +347,7 @@ class LanHttpClient(private val identity: TlsIdentity) {
 
                                         val offset = chunkIndex * ProtocolConstants.CHUNK_SIZE
                                         val chunkLen = minOf(fileSize - offset, ProtocolConstants.CHUNK_SIZE).toInt()
-                                        val chunkData = readChunkBytes(file, offset, chunkLen)
+                                        val chunkData = source.readAt(offset, chunkLen)
                                         val chunkSha256 = TransferHashing.sha256Hex(chunkData)
 
                                         if (!control.awaitIfPaused()) {
@@ -391,7 +465,7 @@ class LanHttpClient(private val identity: TlsIdentity) {
             }
 
             val fileSha256 = try {
-                withContext(Dispatchers.IO) { TransferHashing.sha256FileHex(file) }
+                withContext(Dispatchers.IO) { source.sha256Hex() }
             } catch (e: IOException) {
                 throw ClientException.NetworkException("Failed to hash file: ${e.message}", e)
             }
@@ -497,15 +571,6 @@ class LanHttpClient(private val identity: TlsIdentity) {
                 handle?.dispose()
             }
         }
-
-    private fun readChunkBytes(file: File, offset: Long, length: Int): ByteArray {
-        val buf = ByteArray(length)
-        RandomAccessFile(file, "r").use { raf ->
-            raf.seek(offset)
-            raf.readFully(buf)
-        }
-        return buf
-    }
 
     companion object {
         const val DEFAULT_CHUNK_CONCURRENCY: Int = 3
