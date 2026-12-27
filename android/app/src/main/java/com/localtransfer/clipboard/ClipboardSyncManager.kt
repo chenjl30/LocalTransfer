@@ -278,17 +278,18 @@ class ClipboardSyncManager(private val app: LocalTransferApp) {
                 val pngBytes = withContext(Dispatchers.IO) {
                     readImageUriAsPngCapped(context, uri, resolvedMime)
                 }
-                if (pngBytes != null && pngBytes.isNotEmpty()) {
-                    val hash = TransferHashing.sha256Hex(pngBytes)
-                    val sizeKb = (pngBytes.size / 1024).coerceAtLeast(1)
-                    return ExtractedClip(
-                        contentType = "image/png",
-                        bytes = pngBytes,
-                        hash = hash,
-                        preview = "[图片 ${sizeKb} KB]",
-                        textPayload = null
-                    )
+                if (pngBytes == null || pngBytes.isEmpty()) {
+                    return null
                 }
+                val hash = TransferHashing.sha256Hex(pngBytes)
+                val sizeKb = (pngBytes.size / 1024).coerceAtLeast(1)
+                return ExtractedClip(
+                    contentType = "image/png",
+                    bytes = pngBytes,
+                    hash = hash,
+                    preview = "[图片 ${sizeKb} KB]",
+                    textPayload = null
+                )
             }
         }
 

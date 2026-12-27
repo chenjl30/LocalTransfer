@@ -29,6 +29,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -39,7 +42,9 @@ import androidx.lifecycle.lifecycleScope
 import com.localtransfer.LocalTransferApp
 import com.localtransfer.service.TransferForegroundService
 import com.localtransfer.storage.TargetResolution
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class ShareReceiverActivity : ComponentActivity() {
 
@@ -78,20 +83,22 @@ class ShareReceiverActivity : ComponentActivity() {
         val onlineIds = app.onlinePeers.value.map { it.deviceId }
         when (val resolution = app.configRepo.resolveDefaultTarget(onlineIds)) {
             is TargetResolution.Target -> {
-                sendUrisToPeer(app, sharedUris, resolution.deviceId)
-                finish()
+                openAndEnqueueUrisThenFinish(app, sharedUris, resolution.deviceId)
             }
 
             is TargetResolution.Ambiguous,
             TargetResolution.NoOnlinePeer -> {
                 setContent {
                     MaterialTheme {
+                        var isPreparing by remember { mutableStateOf(false) }
                         SharePeerPickerDialog(
                             app = app,
                             fileCount = sharedUris.size,
+                            isPreparing = isPreparing,
                             onSelectPeer = { deviceId ->
-                                sendUrisToPeer(app, sharedUris, deviceId)
-                                finish()
+                                if (isPreparing) return@SharePeerPickerDialog
+                                isPreparing = true
+                                openAndEnqueueUrisThenFinish(app, sharedUris, deviceId)
                             },
                             onOpenMain = {
                                 startActivity(
@@ -101,7 +108,9 @@ class ShareReceiverActivity : ComponentActivity() {
                                 )
                                 finish()
                             },
-                            onDismiss = { finish() }
+                            onDismiss = {
+                                if (!isPreparing) finish()
+                            }
                         )
                     }
                 }
@@ -109,19 +118,39 @@ class ShareReceiverActivity : ComponentActivity() {
         }
     }
 
-    private fun sendUrisToPeer(app: LocalTransferApp, uris: List<Uri>, targetDeviceId: String) {
-        var queued = 0
-        for (uri in uris) {
-            if (app.enqueueSendUri(uri, targetDeviceId) != null) {
-                queued++
+    /**
+     * Opens ParcelFileDescriptor-backed ChunkDataSources BEFORE finish() so Android does not
+     * revoke temporary FLAG_GRANT_READ_URI_PERMISSION grants while opening on Dispatchers.IO.
+     */
+    private fun openAndEnqueueUrisThenFinish(
+        app: LocalTransferApp,
+        uris: List<Uri>,
+        targetDeviceId: String
+    ) {
+        lifecycleScope.launch {
+            val queued = withContext(Dispatchers.IO) {
+                if (app.resolvePeerEndpoint(targetDeviceId) == null) {
+                    return@withContext 0
+                }
+                var count = 0
+                for (uri in uris) {
+                    val source = runCatching {
+                        app.openUriDataSource(uri, contentResolver)
+                    }.getOrNull() ?: continue
+                    if (app.enqueueSendDataSource(source, targetDeviceId) != null) {
+                        count++
+                    }
+                }
+                count
             }
+            val msg = if (queued > 0) {
+                "正在发送 $queued 个文件"
+            } else {
+                "目标设备不可达或无法读取文件"
+            }
+            Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+            finish()
         }
-        val msg = if (queued > 0) {
-            "正在发送 $queued 个文件"
-        } else {
-            "目标设备当前不可达"
-        }
-        Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
     }
 
     private fun extractSharedUris(incoming: Intent?): List<Uri> {
@@ -157,6 +186,7 @@ class ShareReceiverActivity : ComponentActivity() {
 private fun SharePeerPickerDialog(
     app: LocalTransferApp,
     fileCount: Int,
+    isPreparing: Boolean,
     onSelectPeer: (String) -> Unit,
     onOpenMain: () -> Unit,
     onDismiss: () -> Unit
@@ -195,7 +225,9 @@ private fun SharePeerPickerDialog(
                         Surface(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable(enabled = reachable) { onSelectPeer(peer.deviceId) }
+                                .clickable(enabled = reachable && !isPreparing) {
+                                    onSelectPeer(peer.deviceId)
+                                }
                         ) {
                             Row(
                                 modifier = Modifier

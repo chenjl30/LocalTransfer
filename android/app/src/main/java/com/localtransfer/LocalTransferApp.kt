@@ -52,6 +52,7 @@ import java.nio.channels.FileChannel
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class TransferDirection {
     SEND,
@@ -80,6 +81,17 @@ data class PeerEndpoint(
 private sealed class SendSourceSpec {
     data class UriSource(val uri: Uri, val displayName: String, val knownSize: Long?) : SendSourceSpec()
     data class FileSource(val file: File, val relativePath: String) : SendSourceSpec()
+    class OpenedSource(
+        val source: ChunkDataSource,
+        val relativePath: String
+    ) : SendSourceSpec() {
+        val closed = AtomicBoolean(false)
+        fun closeOnce() {
+            if (closed.compareAndSet(false, true)) {
+                runCatching { source.close() }
+            }
+        }
+    }
 }
 
 private class OutgoingTransferHandle(
@@ -258,19 +270,28 @@ internal class ChannelChunkDataSource private constructor(
             knownSize: Long?
         ): Long? {
             val chanSize = runCatching { channel.size() }.getOrNull()
-            if (chanSize != null && chanSize >= 0L) return chanSize
             val statSize = pfd.statSize
-            if (statSize >= 0L) return statSize
+            if (chanSize != null && chanSize >= 0L) {
+                if (chanSize == 0L && ((knownSize != null && knownSize > 0L) || statSize > 0L)) {
+                    return null
+                }
+                return chanSize
+            }
+            if (statSize >= 0L) {
+                if (statSize == 0L && knownSize != null && knownSize > 0L) {
+                    return null
+                }
+                return statSize
+            }
             if (knownSize != null && knownSize >= 0L) return knownSize
             return null
         }
 
         private fun verifyPositionalRead(channel: FileChannel, size: Long): Boolean {
-            if (size == 0L) return true
             return try {
                 val probe = ByteBuffer.allocate(1)
                 val n = channel.read(probe, 0L)
-                n > 0
+                if (size == 0L) n == -1 else n > 0
             } catch (_: IOException) {
                 false
             }
@@ -395,6 +416,68 @@ class LocalTransferApp : Application() {
         return PeerEndpoint(trusted, lastIp, lastPort)
     }
 
+    /**
+     * Opens a [ChunkDataSource] for [uri] immediately on the caller's thread (intended for
+     * Dispatchers.IO inside short-lived components like ShareReceiverActivity before finish()).
+     */
+    fun openUriDataSource(
+        uri: Uri,
+        resolver: ContentResolver = contentResolver
+    ): ChunkDataSource {
+        val (displayName, knownSize) = queryUriMetadata(uri, resolver)
+        return ChannelChunkDataSource.open(
+            contentResolver = resolver,
+            cacheDir = cacheDir,
+            uri = uri,
+            fileName = displayName,
+            knownSize = knownSize
+        )
+    }
+
+    /**
+     * Enqueues a pre-opened [ChunkDataSource] for sending. Takes ownership of [source] and closes
+     * it cleanly if enqueue fails or once the transfer completes/is cancelled.
+     */
+    fun enqueueSendDataSource(
+        source: ChunkDataSource,
+        targetDeviceId: String?,
+        relativePath: String = source.fileName
+    ): String? {
+        val resolvedTargetId = resolveTargetDeviceId(targetDeviceId)
+        val endpoint = resolvedTargetId?.let { resolvePeerEndpoint(it) }
+        if (resolvedTargetId == null || endpoint == null) {
+            runCatching { source.close() }
+            return null
+        }
+
+        val uiId = "send_${UUID.randomUUID().toString().substring(0, 12)}"
+        val safeName = source.fileName.ifEmpty { "file" }
+        val rel = relativePath.ifBlank { safeName }
+        val spec = SendSourceSpec.OpenedSource(source = source, relativePath = rel)
+        val handle = OutgoingTransferHandle(
+            uiId = uiId,
+            targetDeviceId = resolvedTargetId,
+            sourceSpec = spec,
+            control = TransferControl()
+        )
+        outgoingHandles[uiId] = handle
+
+        upsertTransferItem(
+            TransferUiItem(
+                id = uiId,
+                fileName = safeName,
+                direction = TransferDirection.SEND,
+                peerAlias = endpoint.trustedPeer.alias,
+                bytesTransferred = 0L,
+                totalBytes = source.fileSize.coerceAtLeast(0L),
+                state = TransferState.QUEUED
+            )
+        )
+
+        launchOutgoingTransfer(handle, endpoint)
+        return uiId
+    }
+
     fun enqueueSendUri(uri: Uri, targetDeviceId: String?): String? {
         val resolvedTargetId = resolveTargetDeviceId(targetDeviceId) ?: return null
         val endpoint = resolvePeerEndpoint(resolvedTargetId) ?: return null
@@ -499,7 +582,20 @@ class LocalTransferApp : Application() {
     fun cancelTransfer(id: String) {
         val handle = outgoingHandles[id] ?: return
         handle.control.cancel()
-        handle.job?.cancel()
+        val job = handle.job
+        job?.cancel()
+        val spec = handle.sourceSpec
+        if (spec is SendSourceSpec.OpenedSource) {
+            if (job == null || job.isCompleted) {
+                spec.closeOnce()
+                outgoingHandles.remove(id, handle)
+            } else {
+                job.invokeOnCompletion {
+                    spec.closeOnce()
+                    outgoingHandles.remove(id, handle)
+                }
+            }
+        }
         updateTransferItem(id) {
             it.copy(state = TransferState.INTERRUPTED, errorMessage = "已取消")
         }
@@ -738,7 +834,7 @@ class LocalTransferApp : Application() {
 
     internal fun recordClipboardHistory(item: ClipboardHistoryItem) {
         _clipboardHistory.update { list ->
-            (listOf(item) + list).take(MAX_CLIPBOARD_HISTORY)
+            (listOf(item) + list.filterNot { it.id == item.id }).take(MAX_CLIPBOARD_HISTORY)
         }
     }
 
@@ -810,6 +906,32 @@ class LocalTransferApp : Application() {
                         }
                     }
 
+                    is SendSourceSpec.OpenedSource -> {
+                        if (spec.closed.get()) {
+                            updateTransferItem(handle.uiId) {
+                                it.copy(
+                                    state = TransferState.FAILED,
+                                    errorMessage = "临时分享权限已释放，请重新分享"
+                                )
+                            }
+                            return@launch
+                        }
+                        updateTransferItem(handle.uiId) {
+                            it.copy(totalBytes = spec.source.fileSize, state = TransferState.ACTIVE)
+                        }
+                        lanClient.sendDataSource(
+                            host = endpoint.ip,
+                            port = endpoint.port,
+                            expectedServerFp = endpoint.trustedPeer.certFingerprint,
+                            source = spec.source,
+                            relativePath = spec.relativePath,
+                            control = control,
+                            onProgress = onProgress
+                        )
+                        spec.closeOnce()
+                        outgoingHandles.remove(handle.uiId, handle)
+                    }
+
                     is SendSourceSpec.FileSource -> {
                         lanClient.sendFile(
                             host = endpoint.ip,
@@ -823,10 +945,20 @@ class LocalTransferApp : Application() {
                     }
                 }
             } catch (_: ClientException.CancelledException) {
+                (handle.sourceSpec as? SendSourceSpec.OpenedSource)?.let {
+                    it.closeOnce()
+                    outgoingHandles.remove(handle.uiId, handle)
+                }
                 updateTransferItem(handle.uiId) {
                     it.copy(state = TransferState.INTERRUPTED, errorMessage = "已取消")
                 }
             } catch (_: CancellationException) {
+                if (control.isCancelled()) {
+                    (handle.sourceSpec as? SendSourceSpec.OpenedSource)?.let {
+                        it.closeOnce()
+                        outgoingHandles.remove(handle.uiId, handle)
+                    }
+                }
                 updateTransferItem(handle.uiId) {
                     it.copy(state = TransferState.INTERRUPTED, errorMessage = "已取消")
                 }
@@ -842,11 +974,14 @@ class LocalTransferApp : Application() {
         handle.job = job
     }
 
-    private fun queryUriMetadata(uri: Uri): Pair<String, Long?> {
+    private fun queryUriMetadata(
+        uri: Uri,
+        resolver: ContentResolver = contentResolver
+    ): Pair<String, Long?> {
         var displayName: String? = null
         var size: Long? = null
         runCatching {
-            contentResolver.query(
+            resolver.query(
                 uri,
                 arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
                 null,
