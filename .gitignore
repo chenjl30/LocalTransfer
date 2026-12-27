@@ -1,0 +1,24 @@
+# Existing workspace folders (keep untouched & untracked)
+LocalSend-Windows/
+LocalSend-Android/
+transfer-data/
+.superpowers/
+
+# Rust / Tauri build artifacts
+desktop/src-tauri/target/
+
+# Android / Gradle build artifacts
+android/.gradle/
+android/build/
+android/app/build/
+
+# Signing keys & local temp/staging
+*.jks
+*.p12
+.localtransfer-tmp/
+dist/
+
+# Misc
+node_modules/
+.DS_Store
+Thumbs.db

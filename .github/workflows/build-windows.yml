@@ -1,0 +1,71 @@
+name: Build Windows
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+    paths:
+      - 'desktop/**'
+      - 'protocol-fixtures/**'
+      - '.github/workflows/build-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Run Rust unit and integration tests
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Install Tauri CLI v2
+        uses: taiki-e/install-action@v2
+        with:
+          tool: tauri-cli@^2
+
+      - name: Build Tauri application
+        working-directory: desktop/src-tauri
+        run: cargo tauri build
+
+      - name: Package portable ZIP and collect installers
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $staging = Join-Path $env:RUNNER_TEMP "portable-staging"
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          Copy-Item "desktop/src-tauri/target/release/localtransfer.exe" -Destination (Join-Path $staging "localtransfer.exe")
+          [System.IO.File]::WriteAllText((Join-Path $staging "config.json"), "{}")
+          Compress-Archive -Path (Join-Path $staging "localtransfer.exe"), (Join-Path $staging "config.json") -DestinationPath "dist/LocalTransfer-Windows-portable.zip" -Force
+          $nsisDir = "desktop/src-tauri/target/release/bundle/nsis"
+          if (Test-Path $nsisDir) {
+            Get-ChildItem -Path $nsisDir -Filter "*.exe" | ForEach-Object {
+              Copy-Item $_.FullName -Destination "dist/"
+            }
+          }
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalTransfer-Windows
+          path: dist/*
+
+      - name: Upload release assets on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*

@@ -1,0 +1,49 @@
+{
+  "discovery_beacon": {
+    "device_id": "dev-win-001",
+    "alias": "Chen30",
+    "platform": "windows",
+    "tcp_port": 53327,
+    "protocol_version": 1,
+    "cert_fingerprint": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  },
+  "pair_request": {
+    "device_id": "dev-and-001",
+    "alias": "x300",
+    "platform": "android",
+    "cert_fingerprint": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+    "pin": "482910"
+  },
+  "pair_response": {
+    "accepted": true,
+    "device_id": "dev-win-001",
+    "alias": "Chen30",
+    "platform": "windows",
+    "cert_fingerprint": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  },
+  "transfer_init_request": {
+    "transfer_id": "abcdef0123456789abcdef0123456789",
+    "file_name": "movie.mkv",
+    "relative_path": "videos/movie.mkv",
+    "file_size": 8589934592,
+    "chunk_size": 4194304,
+    "total_chunks": 2048,
+    "file_sha256": null
+  },
+  "transfer_init_response": {
+    "transfer_id": "abcdef0123456789abcdef0123456789",
+    "completed_chunks": [0, 1],
+    "accepted": true
+  },
+  "transfer_complete_request": {
+    "file_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "clipboard_event": {
+    "event_id": "evt-001",
+    "origin_device_id": "dev-win-001",
+    "content_type": "text/plain",
+    "content_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "timestamp_ms": 1766820000000,
+    "payload_base64": "SGVsbG8gTG9jYWxUcmFuc2Zlcg=="
+  }
+}
