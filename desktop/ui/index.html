@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LocalTransfer</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-logo" aria-hidden="true">⇄</span>
+        <span class="brand-title">LocalTransfer</span>
+      </div>
+      <div class="topbar-controls">
+        <div class="peer-picker" title="选择发送目标设备">
+          <span id="peer-status-dot" class="status-dot offline"></span>
+          <select id="peer-select" aria-label="目标设备">
+            <option value="">无在线设备</option>
+          </select>
+        </div>
+        <button id="btn-open-pair" class="btn btn-secondary btn-sm" type="button">配对</button>
+        <button id="btn-open-settings" class="btn btn-icon" type="button" title="设置" aria-label="设置">⚙</button>
+      </div>
+    </header>
+
+    <!-- Pending CLI Send Banner (when --send has ambiguous target) -->
+    <section id="pending-send-banner" class="pending-banner hidden">
+      <div class="pending-banner-text">
+        <strong id="pending-send-summary">有待发送的文件</strong>
+        <span>请在顶部选择目标设备后点击立即发送</span>
+      </div>
+      <div class="pending-banner-actions">
+        <button id="btn-confirm-pending" class="btn btn-primary btn-sm" type="button">立即发送</button>
+        <button id="btn-cancel-pending" class="btn btn-ghost btn-sm" type="button">取消</button>
+      </div>
+    </section>
+
+    <!-- Dropzone & Action Buttons -->
+    <main class="main-content">
+      <section id="dropzone" class="dropzone">
+        <div class="dropzone-icon" aria-hidden="true">📥</div>
+        <div class="dropzone-title">拖拽文件或文件夹到此处发送</div>
+        <div class="dropzone-sub">断点续传 · TLS 局域网直连 · 自动保存</div>
+        <div class="dropzone-actions">
+          <button id="btn-pick-files" class="btn btn-primary" type="button">选择文件</button>
+          <button id="btn-pick-folder" class="btn btn-secondary" type="button">选择文件夹</button>
+          <button id="btn-push-clipboard" class="btn btn-secondary" type="button">发送剪贴板</button>
+        </div>
+      </section>
+
+      <!-- Quick Toggle Pills -->
+      <section class="quick-toggles">
+        <label class="toggle-pill">
+          <input id="toggle-clip-sync" type="checkbox" />
+          <span class="toggle-track"></span>
+          <span class="toggle-label">自动同步剪贴板</span>
+        </label>
+        <label class="toggle-pill">
+          <input id="toggle-auto-accept" type="checkbox" />
+          <span class="toggle-track"></span>
+          <span class="toggle-label">自动接收(受信)</span>
+        </label>
+      </section>
+
+      <!-- Tabs: Transfers & Clipboard History -->
+      <section class="feed-section">
+        <div class="feed-header">
+          <div class="tabs" role="tablist">
+            <button id="tab-transfers" class="tab active" type="button" role="tab" aria-selected="true">
+              传输记录 <span id="badge-transfers" class="tab-badge">0</span>
+            </button>
+            <button id="tab-clipboard" class="tab" type="button" role="tab" aria-selected="false">
+              剪贴板历史 <span id="badge-clipboard" class="tab-badge">0</span>
+            </button>
+          </div>
+          <button id="btn-open-save-dir" class="btn btn-ghost btn-sm" type="button">打开目录</button>
+        </div>
+
+        <div id="panel-transfers" class="feed-list"></div>
+        <div id="panel-clipboard" class="feed-list hidden"></div>
+      </section>
+    </main>
+
+    <!-- Footer status -->
+    <footer class="footer">
+      <span id="footer-local-info" class="footer-info">正在初始化…</span>
+      <span class="footer-hint">关闭窗口即释放内存 · 托盘常驻</span>
+    </footer>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <!-- Pairing Modal -->
+  <div id="modal-pair" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pair-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="pair-modal-title">设备配对</h2>
+        <button class="btn btn-icon modal-close" data-close="modal-pair" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <!-- Mode 1: Let Android pair with this PC -->
+        <div class="card-block">
+          <div class="block-title">让手机连接此电脑</div>
+          <div class="local-addr-box">
+            <span>本机地址：</span>
+            <code id="pair-local-addr">--</code>
+          </div>
+          <div class="pin-row">
+            <div id="pair-pin-display" class="pin-code">------</div>
+            <button id="btn-gen-pin" class="btn btn-primary btn-sm" type="button">生成 6 位配对码</button>
+          </div>
+          <div id="pair-pin-hint" class="muted-text">点击生成一次性配对码（120 秒有效）</div>
+        </div>
+
+        <!-- Mode 2: Connect to Android -->
+        <div class="card-block">
+          <div class="block-title">主动配对局域网设备</div>
+          <div id="discovered-unpaired-list" class="unpaired-list"></div>
+          <form id="form-pair-peer" class="form-stack">
+            <div class="form-row">
+              <label class="field flex-2">
+                <span>设备 IP</span>
+                <input id="input-pair-ip" type="text" placeholder="192.168.1.42" required />
+              </label>
+              <label class="field flex-1">
+                <span>端口</span>
+                <input id="input-pair-port" type="number" value="53327" min="1024" max="65535" required />
+              </label>
+            </div>
+            <label class="field">
+              <span>对方 6 位配对码</span>
+              <input id="input-pair-pin" type="text" inputmode="numeric" maxlength="6" placeholder="输入手机上显示的 6 位数字" required />
+            </label>
+            <div class="form-actions">
+              <button id="btn-add-manual-peer" class="btn btn-secondary btn-sm" type="button">仅添加手动 IP</button>
+              <button class="btn btn-primary btn-sm" type="submit">发起配对</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="modal-settings" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="settings-modal-title">设置</h2>
+        <button class="btn btn-icon modal-close" data-close="modal-settings" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <form id="form-settings" class="form-stack">
+          <label class="field">
+            <span>本机名称</span>
+            <input id="input-alias" type="text" placeholder="我的电脑" />
+          </label>
+
+          <label class="field">
+            <span>接收文件保存目录</span>
+            <div class="input-with-btn">
+              <input id="input-save-dir" type="text" />
+              <button id="btn-browse-save-dir" class="btn btn-secondary btn-sm" type="button">浏览</button>
+            </div>
+          </label>
+
+          <label class="field">
+            <span>监听端口（重启后生效）</span>
+            <input id="input-port" type="number" min="1024" max="65535" value="53327" />
+          </label>
+
+          <label class="checkbox-row">
+            <input id="input-context-menu" type="checkbox" />
+            <span>启用资源管理器右键“通过 LocalTransfer 发送”（当前用户，无需管理员权限）</span>
+          </label>
+
+          <div class="form-actions">
+            <button class="btn btn-primary btn-sm" type="submit">保存设置</button>
+          </div>
+        </form>
+
+        <div class="card-block">
+          <div class="block-title">已信任设备</div>
+          <div id="trusted-peers-list" class="trusted-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -6,9 +6,24 @@ description = "Lightweight LAN file transfer and clipboard sync"
 
 [lib]
 name = "localtransfer_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
 path = "src/lib.rs"
 
+[[bin]]
+name = "localtransfer"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
 [dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-single-instance = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-dialog = "2"
+arboard = "3"
+image = { version = "0.25", default-features = false, features = ["png"] }
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 axum = "0.8"
@@ -29,6 +44,15 @@ uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
 fs2 = "0.4"
 thiserror = "2"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
+] }
 
 [dev-dependencies]
 tempfile = "3"
