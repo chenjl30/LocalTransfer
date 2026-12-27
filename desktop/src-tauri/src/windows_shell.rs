@@ -160,6 +160,97 @@ pub fn ensure_windows_notification_registration(
     Ok(())
 }
 
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn build_toast_xml(title: &str, lines: &[&str]) -> String {
+    let mut xml = String::from(r#"<toast><visual><binding template="ToastGeneric">"#);
+    xml.push_str("<text>");
+    xml.push_str(&xml_escape(title));
+    xml.push_str("</text>");
+    for line in lines {
+        if !line.is_empty() {
+            xml.push_str("<text>");
+            xml.push_str(&xml_escape(line));
+            xml.push_str("</text>");
+        }
+    }
+    xml.push_str("</binding></visual></toast>");
+    xml
+}
+
+/// Shows a native Windows 10/11 Toast notification using WinRT `ToastNotification`.
+/// When `target_path` is provided, clicking the toast directly opens Windows Explorer
+/// at that file (selected) or directory while the tray daemon is running.
+#[cfg(windows)]
+pub fn show_clickable_windows_toast(
+    app_id: &str,
+    title: &str,
+    lines: &[&str],
+    target_path: Option<PathBuf>,
+) -> Result<(), ShellError> {
+    use windows::core::{HSTRING, IInspectable};
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::Foundation::TypedEventHandler;
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+
+    let xml_str = build_toast_xml(title, lines);
+    let xml_doc = XmlDocument::new()
+        .map_err(|e| ShellError::Com(format!("XmlDocument::new: {e}")))?;
+    xml_doc
+        .LoadXml(&HSTRING::from(xml_str))
+        .map_err(|e| ShellError::Com(format!("XmlDocument::LoadXml: {e}")))?;
+
+    let toast = ToastNotification::CreateToastNotification(&xml_doc)
+        .map_err(|e| ShellError::Com(format!("ToastNotification::CreateToastNotification: {e}")))?;
+
+    if let Some(path) = target_path {
+        let handler = TypedEventHandler::<ToastNotification, IInspectable>::new(
+            move |_sender, _args| {
+                if let Err(err) = open_file_location(&path) {
+                    eprintln!("LocalTransfer: failed to open path on toast click: {err}");
+                }
+                Ok(())
+            },
+        );
+        toast
+            .Activated(&handler)
+            .map_err(|e| ShellError::Com(format!("ToastNotification::Activated: {e}")))?;
+    }
+
+    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app_id))
+        .map_err(|e| ShellError::Com(format!("CreateToastNotifierWithId: {e}")))?;
+    notifier
+        .Show(&toast)
+        .map_err(|e| ShellError::Com(format!("ToastNotifier::Show: {e}")))?;
+
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn show_clickable_windows_toast(
+    _app_id: &str,
+    _title: &str,
+    _lines: &[&str],
+    _target_path: Option<PathBuf>,
+) -> Result<(), ShellError> {
+    Err(ShellError::Com(
+        "clickable Windows Toast API is only available on Windows".to_string(),
+    ))
+}
+
 #[cfg(windows)]
 pub fn set_context_menu_enabled(enabled: bool, exe_path: &Path) -> Result<(), ShellError> {
     use winreg::enums::HKEY_CURRENT_USER;
@@ -382,5 +473,18 @@ mod tests {
         let resolved_nested = resolve_existing_parent_dir(&nested_deleted);
         assert_eq!(resolved_nested.as_deref(), Some(dir.path()));
         assert!(!dir.path().join("removed_album").exists());
+    }
+
+    #[test]
+    fn test_build_toast_xml_escapes_special_characters() {
+        let xml = build_toast_xml(
+            "收到新文件（来自 A&B）",
+            &["report <final> \"v1\" 'ok'.pdf · 1.5 MB", "点击打开保存位置"],
+        );
+        assert!(xml.contains("收到新文件（来自 A&amp;B）"));
+        assert!(xml.contains("report &lt;final&gt; &quot;v1&quot; &apos;ok&apos;.pdf · 1.5 MB"));
+        assert!(xml.contains("点击打开保存位置"));
+        assert!(xml.starts_with("<toast>"));
+        assert!(xml.ends_with("</toast>"));
     }
 }

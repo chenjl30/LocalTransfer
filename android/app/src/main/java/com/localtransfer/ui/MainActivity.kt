@@ -1,6 +1,7 @@
 package com.localtransfer.ui
 
 import android.Manifest
+import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -9,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.PowerManager
+import android.provider.DocumentsContract
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -42,6 +44,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Phonelink
 import androidx.compose.material.icons.filled.PlayArrow
@@ -101,9 +104,11 @@ import com.localtransfer.protocol.ProtocolConstants
 import com.localtransfer.protocol.TransferState
 import com.localtransfer.service.TransferForegroundService
 import com.localtransfer.storage.AppConfig
+import com.localtransfer.storage.FolderPathHelper
 import com.localtransfer.storage.TargetResolution
 import com.localtransfer.storage.TrustedPeer
 import kotlinx.coroutines.launch
+import java.io.File
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
@@ -430,8 +435,19 @@ private fun LocalTransferMainScreen(app: LocalTransferApp, lifecycle: Lifecycle)
                 }
             } else {
                 items(transfers, key = { it.id }) { item ->
+                    val folderTarget = item.savedPath ?: if (
+                        item.direction == TransferDirection.RECEIVE &&
+                        item.state == TransferState.COMPLETED
+                    ) {
+                        config.saveDir
+                    } else {
+                        null
+                    }
                     TransferItemCard(
                         item = item,
+                        onOpenFolder = folderTarget?.let { path ->
+                            { openContainingFolder(context, path) }
+                        },
                         onPause = { app.pauseTransfer(item.id) },
                         onResume = { app.resumeTransfer(item.id) },
                         onCancel = { app.cancelTransfer(item.id) }
@@ -596,7 +612,9 @@ private fun PairedDevicesCard(
     val onlineMap = onlinePeers.associateBy { it.deviceId }
 
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (onOpenFolder != null) Modifier.clickable(onClick = onOpenFolder) else Modifier),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
@@ -724,6 +742,7 @@ private fun PairedDevicesCard(
 @Composable
 private fun TransferItemCard(
     item: TransferUiItem,
+    onOpenFolder: (() -> Unit)?,
     onPause: () -> Unit,
     onResume: () -> Unit,
     onCancel: () -> Unit
@@ -747,7 +766,9 @@ private fun TransferItemCard(
     }
 
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (onOpenFolder != null) Modifier.clickable(onClick = onOpenFolder) else Modifier),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
@@ -832,7 +853,31 @@ private fun TransferItemCard(
                             Text("取消")
                         }
                     }
+                } else if (onOpenFolder != null) {
+                    TextButton(onClick = onOpenFolder) {
+                        Icon(
+                            imageVector = Icons.Default.FolderOpen,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("打开目录")
+                    }
                 }
+            }
+
+            if (!item.savedPath.isNullOrBlank()) {
+                val displayDir = remember(item.savedPath) {
+                    val file = File(item.savedPath)
+                    FolderPathHelper.resolveContainingDirPath(item.savedPath, isKnownDirectory = file.isDirectory)
+                }
+                Text(
+                    text = "目录：$displayDir",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
 
             if (!item.errorMessage.isNullOrBlank()) {
@@ -857,7 +902,9 @@ private fun ClipboardHistoryCard(
         "已发送到 ${item.peerAlias}"
     }
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (onOpenFolder != null) Modifier.clickable(onClick = onOpenFolder) else Modifier),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
     ) {
         Row(
@@ -1383,6 +1430,56 @@ private fun TargetPickerDialog(
             }
         }
     )
+}
+
+private fun openContainingFolder(context: Context, fileOrDirPath: String) {
+    val targetFile = File(fileOrDirPath)
+    val dirPath = FolderPathHelper.resolveContainingDirPath(
+        fileOrDirPath = fileOrDirPath,
+        isKnownDirectory = targetFile.isDirectory
+    )
+    val externalRoot = runCatching {
+        Environment.getExternalStorageDirectory().absolutePath
+    }.getOrDefault(FolderPathHelper.DEFAULT_EXTERNAL_ROOT)
+
+    val relDir = FolderPathHelper.toExternalStorageRelativeDir(dirPath, externalRoot)
+    val candidates = mutableListOf<Intent>()
+
+    if (relDir != null) {
+        val docId = "primary:$relDir"
+        val docUri = DocumentsContract.buildDocumentUri(
+            "com.android.externalstorage.documents",
+            docId
+        )
+        // 1. Standard Android DocumentsUI / system file manager directory intent
+        candidates += Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(docUri, DocumentsContract.Document.MIME_TYPE_DIR)
+            putExtra(DocumentsContract.EXTRA_INITIAL_URI, docUri)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        // 2. Common OEM file managers (OriginOS / MIUI / ColorOS / third-party)
+        candidates += Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(docUri, "resource/folder")
+            putExtra(DocumentsContract.EXTRA_INITIAL_URI, docUri)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        if (relDir.startsWith("Download", ignoreCase = true)) {
+            // 3. System Downloads app fallback
+            candidates += Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+    }
+
+    for (intent in candidates) {
+        val launched = runCatching {
+            context.startActivity(intent)
+            true
+        }.getOrDefault(false)
+        if (launched) return
+    }
+
+    Toast.makeText(context, "文件所在目录：$dirPath", Toast.LENGTH_LONG).show()
 }
 
 private fun formatBytesUi(bytes: Long): String {

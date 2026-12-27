@@ -24,7 +24,7 @@ use crate::tls::TlsIdentity;
 use crate::transfer_store::{compute_quick_fingerprint, compute_transfer_id, TransferStore};
 use crate::windows_shell::{
     ensure_windows_notification_registration, is_context_menu_enabled, open_directory,
-    open_file_location, parse_send_args, set_context_menu_enabled,
+    open_file_location, parse_send_args, set_context_menu_enabled, show_clickable_windows_toast,
 };
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -351,6 +351,26 @@ fn notify_user(app: &AppHandle, title: &str, body: &str) {
     if let Err(err) = app.notification().builder().title(title).body(body).show() {
         eprintln!("LocalTransfer: failed to show notification ({title}): {err}");
     }
+}
+
+fn notify_user_with_path(app: &AppHandle, title: &str, lines: &[&str], open_path: Option<PathBuf>) {
+    #[cfg(windows)]
+    {
+        match show_clickable_windows_toast(&app.config().identifier, title, lines, open_path) {
+            Ok(()) => return,
+            Err(err) => {
+                eprintln!(
+                    "LocalTransfer: WinRT clickable toast failed ({err}), falling back to plugin notification"
+                );
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    let _ = open_path;
+
+    let body = lines.join("\n");
+    notify_user(app, title, &body);
 }
 
 fn resolve_config_dir(app: &AppHandle) -> PathBuf {
@@ -1455,7 +1475,10 @@ async fn copy_text(
 }
 
 #[tauri::command]
-fn test_notification(app: AppHandle) -> Result<(), String> {
+fn test_notification(
+    app: AppHandle,
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<(), String> {
     if let Ok(exe_path) = std::env::current_exe() {
         let _ = ensure_windows_notification_registration(
             &app.config().identifier,
@@ -1463,10 +1486,31 @@ fn test_notification(app: AppHandle) -> Result<(), String> {
             &exe_path,
         );
     }
+    let save_dir = {
+        let cfg_guard = state.config.read().expect("config lock poisoned");
+        cfg_guard.config().save_dir.clone()
+    };
+    let lines = [
+        "收到手机传输的文件后，将通过 Windows 通知提醒你。",
+        "点击此通知可直接跳转到保存目录。",
+    ];
+    #[cfg(windows)]
+    {
+        if show_clickable_windows_toast(
+            &app.config().identifier,
+            "LocalTransfer 通知测试",
+            &lines,
+            Some(save_dir),
+        )
+        .is_ok()
+        {
+            return Ok(());
+        }
+    }
     app.notification()
         .builder()
         .title("LocalTransfer 通知测试")
-        .body("收到手机传输的文件后，将通过 Windows 系统通知提醒你。")
+        .body(&lines.join("\n"))
         .show()
         .map_err(|e| format!("发送系统通知失败: {e}"))
 }
@@ -1943,15 +1987,17 @@ pub fn run() {
                                         .parent()
                                         .map(|p| p.to_string_lossy().into_owned())
                                         .unwrap_or_default();
-                                    let body = if saved_dir.is_empty() {
-                                        format!("{file_name} · {size_str}")
+                                    let line1 = format!("{file_name} · {size_str}");
+                                    let line2 = if saved_dir.is_empty() {
+                                        "点击通知打开保存位置".to_string()
                                     } else {
-                                        format!("{file_name} · {size_str}\n已保存至 {saved_dir}")
+                                        format!("点击通知打开保存位置（{saved_dir}）")
                                     };
-                                    notify_user(
+                                    notify_user_with_path(
                                         &evt_app,
                                         &format!("收到新文件（来自 {peer_alias}）"),
-                                        &body,
+                                        &[&line1, &line2],
+                                        Some(saved_path),
                                     );
                                 }
                             }
