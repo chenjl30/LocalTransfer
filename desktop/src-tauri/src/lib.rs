@@ -23,7 +23,8 @@ use crate::server::{start_https_server, RunningServer, ServerEvent, ServerState,
 use crate::tls::TlsIdentity;
 use crate::transfer_store::{compute_quick_fingerprint, compute_transfer_id, TransferStore};
 use crate::windows_shell::{
-    is_context_menu_enabled, open_directory, parse_send_args, set_context_menu_enabled,
+    is_context_menu_enabled, open_directory, open_file_location, parse_send_args,
+    set_context_menu_enabled,
 };
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,7 @@ use walkdir::WalkDir;
 
 const MAX_CLIPBOARD_HISTORY: usize = 20;
 const MAX_TRANSFER_HISTORY: usize = 100;
+const MAX_CONCURRENT_FILE_SENDS: usize = 2;
 const CLIPBOARD_DEBOUNCE_MS: u64 = 120;
 const PROGRESS_EMIT_INTERVAL_MS: u64 = 120;
 
@@ -126,6 +128,7 @@ pub struct AppState {
     transfers: Arc<RwLock<HashMap<String, TransferRecord>>>,
     speed_samples: Arc<Mutex<HashMap<String, SpeedSample>>>,
     transfer_controls: Arc<Mutex<HashMap<String, Arc<TransferControl>>>>,
+    file_send_semaphore: Arc<tokio::sync::Semaphore>,
     send_sources: Arc<Mutex<HashMap<String, SendSourceInfo>>>,
     clipboard_history: Arc<Mutex<VecDeque<ClipboardHistoryItem>>>,
     pending_send_paths: Arc<Mutex<Vec<String>>>,
@@ -291,6 +294,14 @@ impl AppState {
         if let Some(ref item) = *guard {
             let _ = item.set_checked(enabled);
         }
+    }
+
+    fn clear_last_pushed_clip_hash(&self) {
+        let mut last_hash = self
+            .last_pushed_clip_hash
+            .lock()
+            .expect("last_pushed_clip_hash lock poisoned");
+        *last_hash = None;
     }
 }
 
@@ -581,16 +592,29 @@ fn spawn_file_send_task(
             }
         });
 
-        let send_result = client
-            .send_file(
-                addr,
-                &peer.cert_fingerprint,
-                &file_path,
-                &relative_path,
-                Arc::clone(&control),
-                on_progress,
-            )
-            .await;
+        let send_result = if control.is_cancelled() {
+            Err(ClientError::Cancelled)
+        } else {
+            match Arc::clone(&state.file_send_semaphore).acquire_owned().await {
+                Ok(_permit) => {
+                    if control.is_cancelled() {
+                        Err(ClientError::Cancelled)
+                    } else {
+                        client
+                            .send_file(
+                                addr,
+                                &peer.cert_fingerprint,
+                                &file_path,
+                                &relative_path,
+                                Arc::clone(&control),
+                                on_progress,
+                            )
+                            .await
+                    }
+                }
+                Err(_) => Err(ClientError::Cancelled),
+            }
+        };
 
         {
             let mut controls = state
@@ -1391,7 +1415,7 @@ fn open_save_dir(state: tauri::State<'_, Arc<AppState>>) -> Result<(), String> {
 #[tauri::command(rename_all = "snake_case")]
 fn open_directory_for_file(path: String) -> Result<(), String> {
     let target = Path::new(&path);
-    open_directory(target).map_err(|e| format!("打开目录失败: {e}"))
+    open_file_location(target).map_err(|e| format!("打开目录失败: {e}"))
 }
 
 #[tauri::command]
@@ -1403,7 +1427,9 @@ async fn copy_text(
     tokio::task::spawn_blocking(move || set_system_clipboard_text(&guard, &text))
         .await
         .map_err(|e| format!("写入剪贴板任务失败: {e}"))?
-        .map_err(|e| format!("写入剪贴板失败: {e}"))
+        .map_err(|e| format!("写入剪贴板失败: {e}"))?;
+    state.clear_last_pushed_clip_hash();
+    Ok(())
 }
 
 #[tauri::command]
@@ -1515,6 +1541,9 @@ pub fn run() {
                 transfers: Arc::new(RwLock::new(HashMap::new())),
                 speed_samples: Arc::new(Mutex::new(HashMap::new())),
                 transfer_controls: Arc::new(Mutex::new(HashMap::new())),
+                file_send_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                    MAX_CONCURRENT_FILE_SENDS,
+                )),
                 send_sources: Arc::new(Mutex::new(HashMap::new())),
                 clipboard_history: Arc::new(Mutex::new(VecDeque::new())),
                 pending_send_paths: Arc::new(Mutex::new(Vec::new())),
@@ -1863,6 +1892,7 @@ pub fn run() {
 
                                 match apply_res {
                                     Ok(Ok(())) => {
+                                        evt_state.clear_last_pushed_clip_hash();
                                         let decoded_bytes = base64::engine::general_purpose::STANDARD
                                             .decode(event.payload_base64.as_bytes())
                                             .unwrap_or_default();

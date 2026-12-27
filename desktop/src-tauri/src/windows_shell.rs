@@ -106,6 +106,49 @@ pub fn open_directory(path: &Path) -> Result<(), ShellError> {
     Ok(())
 }
 
+pub fn open_file_location(path: &Path) -> Result<(), ShellError> {
+    if path.is_file() {
+        #[cfg(windows)]
+        {
+            Command::new("explorer.exe")
+                .arg("/select,")
+                .arg(path)
+                .spawn()?;
+            return Ok(());
+        }
+
+        #[cfg(not(windows))]
+        {
+            let parent = path.parent().unwrap_or(path);
+            return open_directory(parent);
+        }
+    }
+
+    if path.is_dir() {
+        return open_directory(path);
+    }
+
+    // Never call create_dir_all on a missing/deleted file path; fall back to the nearest existing ancestor directory.
+    let existing_dir = resolve_existing_parent_dir(path).ok_or_else(|| {
+        ShellError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no existing parent directory for {}", path.display()),
+        ))
+    })?;
+    open_directory(&existing_dir)
+}
+
+pub(crate) fn resolve_existing_parent_dir(path: &Path) -> Option<PathBuf> {
+    let mut current = path.parent();
+    while let Some(dir) = current {
+        if dir.is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        current = dir.parent();
+    }
+    None
+}
+
 /// Extract file/directory paths passed via `--send <path>` or `--send=<path>` CLI arguments.
 pub fn parse_send_args(args: &[String]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
@@ -148,7 +191,7 @@ mod tests {
             r"C:\Users\Chen\movie.mkv".to_string(),
             "--send".to_string(),
             r"D:\Photos\Album 2026".to_string(),
-            "--send=C:\temp\notes.txt".to_string(),
+            r"--send=C:\temp\notes.txt".to_string(),
         ];
         let parsed = parse_send_args(&args);
         assert_eq!(
@@ -176,5 +219,24 @@ mod tests {
 
         // Plain launch without --send
         assert!(parse_send_args(&["localtransfer.exe".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn test_resolve_existing_parent_dir_never_creates_missing_file_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let deleted_file = dir.path().join("photo.jpg");
+        assert!(!deleted_file.exists());
+
+        let resolved = resolve_existing_parent_dir(&deleted_file);
+        assert_eq!(resolved.as_deref(), Some(dir.path()));
+        assert!(
+            !deleted_file.exists(),
+            "resolving missing file location must not create a directory named after the file"
+        );
+
+        let nested_deleted = dir.path().join("removed_album").join("photo.jpg");
+        let resolved_nested = resolve_existing_parent_dir(&nested_deleted);
+        assert_eq!(resolved_nested.as_deref(), Some(dir.path()));
+        assert!(!dir.path().join("removed_album").exists());
     }
 }
