@@ -1,0 +1,509 @@
+package com.localtransfer.net
+
+import com.localtransfer.crypto.TlsIdentity
+import com.localtransfer.protocol.ClipboardEvent
+import com.localtransfer.protocol.PairRequest
+import com.localtransfer.protocol.PairResponse
+import com.localtransfer.protocol.ProtocolConstants
+import com.localtransfer.protocol.ProtocolJson
+import com.localtransfer.protocol.TransferCompleteRequest
+import com.localtransfer.protocol.TransferInitRequest
+import com.localtransfer.protocol.TransferInitResponse
+import com.localtransfer.protocol.TransferState
+import com.localtransfer.storage.TransferHashing
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import java.io.File
+import java.io.IOException
+import java.io.RandomAccessFile
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+
+class TransferControl {
+    private enum class ControlState { ACTIVE, PAUSED, CANCELLED }
+
+    private val state = MutableStateFlow(ControlState.ACTIVE)
+
+    fun pause() {
+        state.update { current ->
+            if (current == ControlState.CANCELLED) ControlState.CANCELLED else ControlState.PAUSED
+        }
+    }
+
+    fun resume() {
+        state.update { current ->
+            if (current == ControlState.CANCELLED) ControlState.CANCELLED else ControlState.ACTIVE
+        }
+    }
+
+    fun cancel() {
+        state.value = ControlState.CANCELLED
+    }
+
+    fun isPaused(): Boolean = state.value == ControlState.PAUSED
+
+    fun isCancelled(): Boolean = state.value == ControlState.CANCELLED
+
+    suspend fun awaitIfPaused(): Boolean {
+        val resolved = state.first { it != ControlState.PAUSED }
+        return resolved == ControlState.ACTIVE
+    }
+
+    internal suspend fun awaitCancelled() {
+        state.first { it == ControlState.CANCELLED }
+    }
+}
+
+data class SendProgress(
+    val transferId: String,
+    val fileName: String,
+    val bytesSent: Long,
+    val totalBytes: Long,
+    val state: TransferState
+)
+
+sealed class ClientException(message: String, cause: Throwable? = null) : Exception(message, cause) {
+    class CancelledException(message: String = "Transfer cancelled") : ClientException(message)
+    class HttpStatusException(val code: Int, val body: String) :
+        ClientException("Server returned HTTP $code: $body")
+
+    class NetworkException(message: String, cause: Throwable? = null) : ClientException(message, cause)
+}
+
+class LanHttpClient(private val identity: TlsIdentity) {
+
+    suspend fun pair(host: String, port: Int, req: PairRequest): PairResponse {
+        val client = buildClient(expectedServerFp = null)
+        try {
+            val url = "${baseUrl(host, port)}/api/v1/pair/request"
+            val body = ProtocolJson.encodeToString(req).toRequestBody(JSON_MEDIA_TYPE)
+            val request = Request.Builder()
+                .url(url)
+                .post(body)
+                .build()
+
+            executeCancellable(client, request).use { response ->
+                val respText = readBodySafely(response)
+                if (!response.isSuccessful) {
+                    throw ClientException.HttpStatusException(response.code, respText)
+                }
+                return try {
+                    ProtocolJson.decodeFromString<PairResponse>(respText)
+                } catch (e: SerializationException) {
+                    throw ClientException.NetworkException("Invalid pair response JSON: ${e.message}", e)
+                }
+            }
+        } finally {
+            closeClient(client)
+        }
+    }
+
+    suspend fun sendFile(
+        host: String,
+        port: Int,
+        expectedServerFp: String,
+        file: File,
+        relativePath: String,
+        control: TransferControl = TransferControl(),
+        onProgress: (SendProgress) -> Unit = {}
+    ): String {
+        if (!control.awaitIfPaused()) {
+            throw ClientException.CancelledException()
+        }
+
+        if (!file.isFile) {
+            throw ClientException.NetworkException("File does not exist or is not a regular file: ${file.absolutePath}")
+        }
+
+        val fileName = file.name.ifEmpty {
+            throw ClientException.NetworkException("File has empty name: ${file.absolutePath}")
+        }
+        val fileSize = file.length()
+        val quickFp = try {
+            withContext(Dispatchers.IO) { TransferHashing.computeQuickFingerprint(file) }
+        } catch (e: IOException) {
+            throw ClientException.NetworkException("Failed to fingerprint file: ${e.message}", e)
+        }
+        val transferId = TransferHashing.computeTransferId(fileName, fileSize, quickFp)
+        val normalizedRel = if (relativePath.isBlank()) fileName else relativePath.replace('\\', '/')
+        val totalChunks = if (fileSize == 0L) {
+            0L
+        } else {
+            (fileSize - 1L) / ProtocolConstants.CHUNK_SIZE + 1L
+        }
+
+        val base = baseUrl(host, port)
+        val client = buildClient(expectedServerFp = expectedServerFp)
+
+        try {
+            val initReq = TransferInitRequest(
+                transferId = transferId,
+                fileName = fileName,
+                relativePath = normalizedRel,
+                fileSize = fileSize,
+                chunkSize = ProtocolConstants.CHUNK_SIZE,
+                totalChunks = totalChunks,
+                fileSha256 = null
+            )
+            val initHttpReq = Request.Builder()
+                .url("$base/api/v1/transfers/init")
+                .post(ProtocolJson.encodeToString(initReq).toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+
+            val initResp: TransferInitResponse = executeCancellable(client, initHttpReq).use { response ->
+                val respText = readBodySafely(response)
+                if (!response.isSuccessful) {
+                    throw ClientException.HttpStatusException(response.code, respText)
+                }
+                try {
+                    ProtocolJson.decodeFromString<TransferInitResponse>(respText)
+                } catch (e: SerializationException) {
+                    throw ClientException.NetworkException("Invalid init response JSON: ${e.message}", e)
+                }
+            }
+
+            if (!initResp.accepted) {
+                throw ClientException.HttpStatusException(403, "Transfer rejected by peer")
+            }
+
+            val completedSet = initResp.completedChunks.toHashSet()
+            var initialBytes = 0L
+            for (index in completedSet) {
+                if (index in 0L until totalChunks) {
+                    val offset = index * ProtocolConstants.CHUNK_SIZE
+                    val len = minOf(fileSize - offset, ProtocolConstants.CHUNK_SIZE)
+                    initialBytes = (initialBytes + len).coerceAtMost(fileSize)
+                }
+            }
+            val bytesSent = AtomicLong(initialBytes)
+
+            onProgress(
+                SendProgress(
+                    transferId = transferId,
+                    fileName = fileName,
+                    bytesSent = bytesSent.get(),
+                    totalBytes = fileSize,
+                    state = TransferState.ACTIVE
+                )
+            )
+
+            val remainingChunks = (0L until totalChunks).filter { it !in completedSet }
+            if (remainingChunks.isNotEmpty()) {
+                val semaphore = Semaphore(DEFAULT_CHUNK_CONCURRENCY)
+                val firstError = AtomicReference<ClientException?>(null)
+
+                coroutineScope {
+                    val uploadsJob = Job(coroutineContext[Job])
+                    val uploadScope = CoroutineScope(coroutineContext + uploadsJob)
+                    val watcher = launch {
+                        control.awaitCancelled()
+                        uploadsJob.cancel(CancellationException("Transfer cancelled"))
+                    }
+                    val launchedJobs = ArrayList<Job>(remainingChunks.size)
+
+                    try {
+                        for (chunkIndex in remainingChunks) {
+                            if (firstError.get() != null || control.isCancelled()) break
+
+                            if (control.isPaused()) {
+                                onProgress(
+                                    SendProgress(
+                                        transferId = transferId,
+                                        fileName = fileName,
+                                        bytesSent = bytesSent.get(),
+                                        totalBytes = fileSize,
+                                        state = TransferState.PAUSED
+                                    )
+                                )
+                            }
+                            if (!control.awaitIfPaused()) {
+                                uploadsJob.cancel(CancellationException("Transfer cancelled"))
+                                break
+                            }
+
+                            semaphore.acquire()
+                            if (firstError.get() != null || !control.awaitIfPaused()) {
+                                semaphore.release()
+                                if (control.isCancelled()) {
+                                    uploadsJob.cancel(CancellationException("Transfer cancelled"))
+                                }
+                                break
+                            }
+
+                            val job = uploadScope.launch(Dispatchers.IO) {
+                                try {
+                                    if (!control.awaitIfPaused()) {
+                                        uploadsJob.cancel(CancellationException("Transfer cancelled"))
+                                        return@launch
+                                    }
+
+                                    val offset = chunkIndex * ProtocolConstants.CHUNK_SIZE
+                                    val chunkLen = minOf(fileSize - offset, ProtocolConstants.CHUNK_SIZE).toInt()
+                                    val chunkData = readChunkBytes(file, offset, chunkLen)
+                                    val chunkSha256 = TransferHashing.sha256Hex(chunkData)
+
+                                    if (!control.awaitIfPaused()) {
+                                        uploadsJob.cancel(CancellationException("Transfer cancelled"))
+                                        return@launch
+                                    }
+
+                                    val chunkReq = Request.Builder()
+                                        .url("$base/api/v1/transfers/$transferId/chunks/$chunkIndex")
+                                        .header("X-Chunk-Sha256", chunkSha256)
+                                        .put(chunkData.toRequestBody(OCTET_STREAM_MEDIA_TYPE))
+                                        .build()
+
+                                    executeCancellable(client, chunkReq).use { response ->
+                                        if (!response.isSuccessful) {
+                                            val errBody = readBodySafely(response)
+                                            val err = ClientException.HttpStatusException(response.code, errBody)
+                                            firstError.compareAndSet(null, err)
+                                            uploadsJob.cancel(CancellationException("Chunk upload failed"))
+                                            return@launch
+                                        }
+                                    }
+
+                                    val updatedSent = bytesSent.addAndGet(chunkLen.toLong()).coerceAtMost(fileSize)
+                                    onProgress(
+                                        SendProgress(
+                                            transferId = transferId,
+                                            fileName = fileName,
+                                            bytesSent = updatedSent,
+                                            totalBytes = fileSize,
+                                            state = TransferState.ACTIVE
+                                        )
+                                    )
+                                    if (control.isCancelled()) {
+                                        uploadsJob.cancel(CancellationException("Transfer cancelled"))
+                                    }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: ClientException) {
+                                    if (!control.isCancelled()) {
+                                        firstError.compareAndSet(null, e)
+                                        uploadsJob.cancel(CancellationException("Chunk upload failed"))
+                                    }
+                                } catch (e: IOException) {
+                                    if (!control.isCancelled()) {
+                                        firstError.compareAndSet(
+                                            null,
+                                            ClientException.NetworkException(
+                                                "Chunk $chunkIndex failed: ${e.message}",
+                                                e
+                                            )
+                                        )
+                                        uploadsJob.cancel(CancellationException("Chunk I/O error"))
+                                    }
+                                } finally {
+                                    semaphore.release()
+                                }
+                            }
+                            launchedJobs.add(job)
+                        }
+
+                        for (job in launchedJobs) {
+                            job.join()
+                        }
+                        uploadsJob.complete()
+                    } finally {
+                        watcher.cancel()
+                        uploadsJob.cancel()
+                    }
+                }
+
+                if (control.isCancelled()) {
+                    onProgress(
+                        SendProgress(
+                            transferId = transferId,
+                            fileName = fileName,
+                            bytesSent = bytesSent.get(),
+                            totalBytes = fileSize,
+                            state = TransferState.INTERRUPTED
+                        )
+                    )
+                    throw ClientException.CancelledException()
+                }
+
+                val recordedError = firstError.get()
+                if (recordedError != null) {
+                    onProgress(
+                        SendProgress(
+                            transferId = transferId,
+                            fileName = fileName,
+                            bytesSent = bytesSent.get(),
+                            totalBytes = fileSize,
+                            state = TransferState.FAILED
+                        )
+                    )
+                    throw recordedError
+                }
+            }
+
+            if (!control.awaitIfPaused()) {
+                onProgress(
+                    SendProgress(
+                        transferId = transferId,
+                        fileName = fileName,
+                        bytesSent = bytesSent.get(),
+                        totalBytes = fileSize,
+                        state = TransferState.INTERRUPTED
+                    )
+                )
+                throw ClientException.CancelledException()
+            }
+
+            val fileSha256 = try {
+                withContext(Dispatchers.IO) { TransferHashing.sha256FileHex(file) }
+            } catch (e: IOException) {
+                throw ClientException.NetworkException("Failed to hash file: ${e.message}", e)
+            }
+
+            val completeReq = TransferCompleteRequest(fileSha256 = fileSha256)
+            val completeHttpReq = Request.Builder()
+                .url("$base/api/v1/transfers/$transferId/complete")
+                .post(ProtocolJson.encodeToString(completeReq).toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+
+            executeCancellable(client, completeHttpReq).use { response ->
+                if (!response.isSuccessful) {
+                    val errBody = readBodySafely(response)
+                    throw ClientException.HttpStatusException(response.code, errBody)
+                }
+            }
+
+            onProgress(
+                SendProgress(
+                    transferId = transferId,
+                    fileName = fileName,
+                    bytesSent = fileSize,
+                    totalBytes = fileSize,
+                    state = TransferState.COMPLETED
+                )
+            )
+
+            return transferId
+        } finally {
+            closeClient(client)
+        }
+    }
+
+    suspend fun sendClipboard(
+        host: String,
+        port: Int,
+        expectedServerFp: String,
+        event: ClipboardEvent
+    ) {
+        val client = buildClient(expectedServerFp = expectedServerFp)
+        try {
+            val url = "${baseUrl(host, port)}/api/v1/clipboard"
+            val body = ProtocolJson.encodeToString(event).toRequestBody(JSON_MEDIA_TYPE)
+            val request = Request.Builder()
+                .url(url)
+                .post(body)
+                .build()
+
+            executeCancellable(client, request).use { response ->
+                if (!response.isSuccessful) {
+                    val errBody = readBodySafely(response)
+                    throw ClientException.HttpStatusException(response.code, errBody)
+                }
+            }
+        } finally {
+            closeClient(client)
+        }
+    }
+
+    private fun buildClient(expectedServerFp: String?): OkHttpClient {
+        return identity.createPinnedOkHttpClient(expectedServerFp)
+            .newBuilder()
+            .connectTimeout(CONNECT_TIMEOUT_SECS, TimeUnit.SECONDS)
+            .readTimeout(IO_TIMEOUT_SECS, TimeUnit.SECONDS)
+            .writeTimeout(IO_TIMEOUT_SECS, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private fun closeClient(client: OkHttpClient) {
+        try {
+            client.connectionPool.evictAll()
+        } catch (_: Exception) {
+            // Best-effort cleanup
+        }
+        try {
+            client.dispatcher.executorService.shutdown()
+        } catch (_: Exception) {
+            // Best-effort cleanup
+        }
+    }
+
+    private suspend fun executeCancellable(client: OkHttpClient, request: Request): Response =
+        withContext(Dispatchers.IO) {
+            val call = client.newCall(request)
+            val handle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    call.cancel()
+                }
+            }
+            try {
+                call.execute()
+            } catch (e: IOException) {
+                coroutineContext.ensureActive()
+                throw ClientException.NetworkException("HTTP request failed: ${e.message}", e)
+            } finally {
+                handle?.dispose()
+            }
+        }
+
+    private fun readBodySafely(response: Response): String {
+        return try {
+            response.body?.string().orEmpty()
+        } catch (_: IOException) {
+            ""
+        }
+    }
+
+    private fun readChunkBytes(file: File, offset: Long, length: Int): ByteArray {
+        val buf = ByteArray(length)
+        RandomAccessFile(file, "r").use { raf ->
+            raf.seek(offset)
+            raf.readFully(buf)
+        }
+        return buf
+    }
+
+    companion object {
+        const val DEFAULT_CHUNK_CONCURRENCY: Int = 3
+        private const val CONNECT_TIMEOUT_SECS: Long = 10L
+        private const val IO_TIMEOUT_SECS: Long = 60L
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
+
+        private fun baseUrl(host: String, port: Int): String {
+            val trimmed = host.trim()
+            val formattedHost = if (trimmed.contains(':') && !trimmed.startsWith('[')) {
+                "[$trimmed]"
+            } else {
+                trimmed
+            }
+            return "https://$formattedHost:$port"
+        }
+    }
+}
