@@ -134,10 +134,11 @@ class ShareReceiverActivity : ComponentActivity() {
                 }
                 var count = 0
                 for (uri in uris) {
+                    val localPath = app.resolveLocalPathFromUri(uri, contentResolver)
                     val source = runCatching {
                         app.openUriDataSource(uri, contentResolver)
                     }.getOrNull() ?: continue
-                    if (app.enqueueSendDataSource(source, targetDeviceId) != null) {
+                    if (app.enqueueSendDataSource(source, targetDeviceId, localPath = localPath) != null) {
                         count++
                     }
                 }

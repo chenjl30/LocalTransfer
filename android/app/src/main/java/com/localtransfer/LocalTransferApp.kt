@@ -4,7 +4,10 @@ import android.app.Application
 import android.content.ContentResolver
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import com.localtransfer.clipboard.ClipboardHistoryItem
 import com.localtransfer.clipboard.ClipboardSyncManager
@@ -25,6 +28,7 @@ import com.localtransfer.protocol.TransferState
 import com.localtransfer.service.TransferForegroundService
 import com.localtransfer.storage.AppConfig
 import com.localtransfer.storage.ConfigRepository
+import com.localtransfer.storage.FolderPathHelper
 import com.localtransfer.storage.TargetResolution
 import com.localtransfer.storage.TransferStore
 import com.localtransfer.storage.TrustedPeer
@@ -435,13 +439,65 @@ class LocalTransferApp : Application() {
     }
 
     /**
+     * Best-effort resolution of an Android URI to a local filesystem path so transfer history
+     * items can open their containing folder in the system file manager.
+     */
+    fun resolveLocalPathFromUri(
+        uri: Uri,
+        resolver: ContentResolver = contentResolver
+    ): String? {
+        if ("file".equals(uri.scheme, ignoreCase = true)) {
+            return uri.path
+        }
+        val externalRoot = runCatching {
+            Environment.getExternalStorageDirectory().absolutePath
+        }.getOrDefault(FolderPathHelper.DEFAULT_EXTERNAL_ROOT)
+
+        if (DocumentsContract.isDocumentUri(this, uri) &&
+            uri.authority == "com.android.externalstorage.documents"
+        ) {
+            val docId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
+            if (!docId.isNullOrBlank()) {
+                FolderPathHelper.extractPrimaryPathFromDocumentId(docId, externalRoot)?.let {
+                    return it
+                }
+            }
+        }
+
+        // Best-effort MediaStore RELATIVE_PATH + DISPLAY_NAME lookup (API 29+)
+        return runCatching {
+            resolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use null
+                val relIdx = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                val nameIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                val rel = if (relIdx >= 0 && !cursor.isNull(relIdx)) cursor.getString(relIdx) else null
+                val name = if (nameIdx >= 0 && !cursor.isNull(nameIdx)) cursor.getString(nameIdx) else null
+                if (!rel.isNullOrBlank()) {
+                    val cleanRel = rel.replace('\\', '/').trim('/')
+                    val rootClean = externalRoot.trimEnd('/')
+                    if (!name.isNullOrBlank()) "$rootClean/$cleanRel/$name" else "$rootClean/$cleanRel"
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
+    }
+
+    /**
      * Enqueues a pre-opened [ChunkDataSource] for sending. Takes ownership of [source] and closes
      * it cleanly if enqueue fails or once the transfer completes/is cancelled.
      */
     fun enqueueSendDataSource(
         source: ChunkDataSource,
         targetDeviceId: String?,
-        relativePath: String = source.fileName
+        relativePath: String = source.fileName,
+        localPath: String? = null
     ): String? {
         val resolvedTargetId = resolveTargetDeviceId(targetDeviceId)
         val endpoint = resolvedTargetId?.let { resolvePeerEndpoint(it) }
@@ -470,7 +526,8 @@ class LocalTransferApp : Application() {
                 peerAlias = endpoint.trustedPeer.alias,
                 bytesTransferred = 0L,
                 totalBytes = source.fileSize.coerceAtLeast(0L),
-                state = TransferState.QUEUED
+                state = TransferState.QUEUED,
+                savedPath = localPath
             )
         )
 
@@ -483,6 +540,7 @@ class LocalTransferApp : Application() {
         val endpoint = resolvePeerEndpoint(resolvedTargetId) ?: return null
 
         val (displayName, knownSize) = queryUriMetadata(uri)
+        val resolvedLocalPath = resolveLocalPathFromUri(uri)
         val uiId = "send_${UUID.randomUUID().toString().substring(0, 12)}"
         val spec = SendSourceSpec.UriSource(
             uri = uri,
@@ -505,7 +563,8 @@ class LocalTransferApp : Application() {
                 peerAlias = endpoint.trustedPeer.alias,
                 bytesTransferred = 0L,
                 totalBytes = knownSize ?: 0L,
-                state = TransferState.QUEUED
+                state = TransferState.QUEUED,
+                savedPath = resolvedLocalPath
             )
         )
 
@@ -537,7 +596,8 @@ class LocalTransferApp : Application() {
                 peerAlias = endpoint.trustedPeer.alias,
                 bytesTransferred = 0L,
                 totalBytes = if (file.isFile) file.length() else 0L,
-                state = TransferState.QUEUED
+                state = TransferState.QUEUED,
+                savedPath = file.absolutePath
             )
         )
 
