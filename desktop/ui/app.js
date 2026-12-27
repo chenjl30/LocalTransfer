@@ -57,7 +57,9 @@
     inputSaveDir: document.getElementById("input-save-dir"),
     btnBrowseSaveDir: document.getElementById("btn-browse-save-dir"),
     inputPort: document.getElementById("input-port"),
+    inputNotifyReceive: document.getElementById("input-notify-receive"),
     inputContextMenu: document.getElementById("input-context-menu"),
+    btnTestNotification: document.getElementById("btn-test-notification"),
     trustedPeersList: document.getElementById("trusted-peers-list"),
   };
 
@@ -471,6 +473,7 @@
     els.inputAlias.value = snap.config?.alias || "";
     els.inputSaveDir.value = snap.config?.save_dir || "";
     els.inputPort.value = String(snap.config?.port || 53327);
+    els.inputNotifyReceive.checked = snap.config?.notify_on_receive !== false;
     els.inputContextMenu.checked = Boolean(snap.context_menu_enabled);
   }
 
@@ -761,6 +764,16 @@
       }
     });
 
+    els.btnTestNotification.addEventListener("click", async () => {
+      if (!invoke) return;
+      try {
+        await invoke("test_notification");
+        showToast("已发送测试通知，请查看 Windows 右下角");
+      } catch (err) {
+        showToast(`发送通知失败: ${err}`);
+      }
+    });
+
     els.formSettings.addEventListener("submit", async (e) => {
       e.preventDefault();
       const portNum = Number.parseInt(els.inputPort.value, 10);
@@ -769,6 +782,7 @@
           alias: els.inputAlias.value.trim(),
           save_dir: els.inputSaveDir.value.trim(),
           port: Number.isFinite(portNum) ? portNum : undefined,
+          notify_on_receive: els.inputNotifyReceive.checked,
           context_menu_enabled: els.inputContextMenu.checked,
         },
         "设置已保存"

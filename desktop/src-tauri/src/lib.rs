@@ -23,8 +23,8 @@ use crate::server::{start_https_server, RunningServer, ServerEvent, ServerState,
 use crate::tls::TlsIdentity;
 use crate::transfer_store::{compute_quick_fingerprint, compute_transfer_id, TransferStore};
 use crate::windows_shell::{
-    is_context_menu_enabled, open_directory, open_file_location, parse_send_args,
-    set_context_menu_enabled,
+    ensure_windows_notification_registration, is_context_menu_enabled, open_directory,
+    open_file_location, parse_send_args, set_context_menu_enabled,
 };
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -89,6 +89,7 @@ pub struct SettingsPatch {
     pub save_dir: Option<String>,
     pub port: Option<u16>,
     pub auto_accept: Option<bool>,
+    pub notify_on_receive: Option<bool>,
     pub clipboard_sync_enabled: Option<bool>,
     /// Empty string clears the default target; non-empty sets the default target device ID.
     pub default_target_device_id: Option<String>,
@@ -330,8 +331,26 @@ fn emit_if_window_open<S: Serialize + Clone>(app: &AppHandle, event: &str, paylo
     }
 }
 
+fn format_file_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn notify_user(app: &AppHandle, title: &str, body: &str) {
-    let _ = app.notification().builder().title(title).body(body).show();
+    if let Err(err) = app.notification().builder().title(title).body(body).show() {
+        eprintln!("LocalTransfer: failed to show notification ({title}): {err}");
+    }
 }
 
 fn resolve_config_dir(app: &AppHandle) -> PathBuf {
@@ -1353,6 +1372,9 @@ fn update_settings(
             if let Some(auto_accept) = patch.auto_accept {
                 cfg.auto_accept = auto_accept;
             }
+            if let Some(notify_on_receive) = patch.notify_on_receive {
+                cfg.notify_on_receive = notify_on_receive;
+            }
             if let Some(clip_enabled) = patch.clipboard_sync_enabled {
                 cfg.clipboard_sync_enabled = clip_enabled;
                 clip_enabled_changed = Some(clip_enabled);
@@ -1430,6 +1452,23 @@ async fn copy_text(
         .map_err(|e| format!("写入剪贴板失败: {e}"))?;
     state.clear_last_pushed_clip_hash();
     Ok(())
+}
+
+#[tauri::command]
+fn test_notification(app: AppHandle) -> Result<(), String> {
+    if let Ok(exe_path) = std::env::current_exe() {
+        let _ = ensure_windows_notification_registration(
+            &app.config().identifier,
+            "LocalTransfer",
+            &exe_path,
+        );
+    }
+    app.notification()
+        .builder()
+        .title("LocalTransfer 通知测试")
+        .body("收到手机传输的文件后，将通过 Windows 系统通知提醒你。")
+        .show()
+        .map_err(|e| format!("发送系统通知失败: {e}"))
 }
 
 #[tauri::command]
@@ -1545,6 +1584,18 @@ pub fn run() {
         )
         .setup(|app| {
             let app_handle = app.handle().clone();
+
+            // Register Windows Start Menu AUMID shortcut so portable exe receives native Windows 10/11 Toast notifications
+            if let Ok(exe_path) = std::env::current_exe() {
+                if let Err(err) = ensure_windows_notification_registration(
+                    &app.config().identifier,
+                    "LocalTransfer",
+                    &exe_path,
+                ) {
+                    eprintln!("LocalTransfer: failed to register Windows notification AUMID: {err}");
+                }
+            }
+
             let config_dir = resolve_config_dir(&app_handle);
 
             let cfg_mgr = ConfigManager::load_or_init(config_dir.clone())?;
@@ -1881,11 +1932,28 @@ pub fn run() {
                                 };
                                 evt_state.trim_transfers_if_needed();
                                 emit_if_window_open(&evt_app, "transfers-updated", record);
-                                notify_user(
-                                    &evt_app,
-                                    "收到新文件",
-                                    &format!("{file_name}（来自 {peer_alias}）"),
-                                );
+                                let should_notify = {
+                                    let cfg_guard =
+                                        evt_state.config.read().expect("config lock poisoned");
+                                    cfg_guard.config().notify_on_receive
+                                };
+                                if should_notify {
+                                    let size_str = format_file_size(file_size);
+                                    let saved_dir = saved_path
+                                        .parent()
+                                        .map(|p| p.to_string_lossy().into_owned())
+                                        .unwrap_or_default();
+                                    let body = if saved_dir.is_empty() {
+                                        format!("{file_name} · {size_str}")
+                                    } else {
+                                        format!("{file_name} · {size_str}\n已保存至 {saved_dir}")
+                                    };
+                                    notify_user(
+                                        &evt_app,
+                                        &format!("收到新文件（来自 {peer_alias}）"),
+                                        &body,
+                                    );
+                                }
                             }
                             Ok(ServerEvent::ClipboardReceived { event, peer_alias }) => {
                                 let guard_clone = Arc::clone(&evt_state.anti_loop);
@@ -2035,6 +2103,7 @@ pub fn run() {
             open_save_dir,
             open_directory_for_file,
             copy_text,
+            test_notification,
             pick_files,
             pick_folder,
             clear_pending_send_paths,

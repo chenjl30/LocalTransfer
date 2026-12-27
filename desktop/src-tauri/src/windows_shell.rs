@@ -14,6 +14,150 @@ pub enum ShellError {
     Io(#[from] std::io::Error),
     #[error("invalid executable path: {0}")]
     InvalidExePath(String),
+    #[error("Windows shell/COM error: {0}")]
+    Com(String),
+}
+
+/// Ensures Windows 10/11 recognizes this portable executable for native Toast notifications
+/// by setting the process AUMID, writing HKCU AppUserModelId metadata, and creating/updating
+/// a per-user Start Menu shortcut stamped with `System.AppUserModel.ID`.
+#[cfg(windows)]
+pub fn ensure_windows_notification_registration(
+    app_id: &str,
+    display_name: &str,
+    exe_path: &Path,
+) -> Result<(), ShellError> {
+    use windows::core::{Interface, GUID, PCWSTR};
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+    use windows::Win32::UI::Shell::{
+        IShellLinkW, SetCurrentProcessExplicitAppUserModelID, ShellLink,
+    };
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+        pid: 5,
+    };
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let exe_str = exe_path
+        .to_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ShellError::InvalidExePath(format!(
+                "executable path is empty or non-UTF8: {}",
+                exe_path.display()
+            ))
+        })?;
+
+    // 1. Register AUMID display metadata under HKCU (no admin required)
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let aumid_key_path = format!(r"Software\Classes\AppUserModelId\{app_id}");
+    if let Ok((aumid_key, _)) = hkcu.create_subkey(&aumid_key_path) {
+        let _ = aumid_key.set_value("DisplayName", &display_name);
+        let _ = aumid_key.set_value("ShowInSettings", &1u32);
+    }
+
+    // 2. Bind running process to the explicit AUMID
+    let app_id_wide = to_wide(app_id);
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(app_id_wide.as_ptr()));
+    }
+
+    // 3. Create or refresh Start Menu Programs shortcut with System.AppUserModel.ID
+    let appdata = std::env::var("APPDATA").map_err(|_| {
+        ShellError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "APPDATA environment variable not set",
+        ))
+    })?;
+    let programs_dir = PathBuf::from(appdata)
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs");
+    std::fs::create_dir_all(&programs_dir)?;
+    let shortcut_path = programs_dir.join(format!("{display_name}.lnk"));
+    let shortcut_str = shortcut_path.to_str().ok_or_else(|| {
+        ShellError::InvalidExePath(format!(
+            "shortcut path is non-UTF8: {}",
+            shortcut_path.display()
+        ))
+    })?;
+
+    let exe_wide = to_wide(exe_str);
+    let work_dir_wide = exe_path
+        .parent()
+        .and_then(|p| p.to_str())
+        .map(to_wide);
+    let desc_wide = to_wide(display_name);
+    let shortcut_wide = to_wide(shortcut_str);
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let should_uninit = hr.is_ok();
+
+        let result: Result<(), ShellError> = (|| {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| ShellError::Com(format!("CoCreateInstance(ShellLink): {e}")))?;
+
+            link.SetPath(PCWSTR(exe_wide.as_ptr()))
+                .map_err(|e| ShellError::Com(format!("IShellLinkW::SetPath: {e}")))?;
+            if let Some(ref wd) = work_dir_wide {
+                link.SetWorkingDirectory(PCWSTR(wd.as_ptr()))
+                    .map_err(|e| ShellError::Com(format!("IShellLinkW::SetWorkingDirectory: {e}")))?;
+            }
+            link.SetDescription(PCWSTR(desc_wide.as_ptr()))
+                .map_err(|e| ShellError::Com(format!("IShellLinkW::SetDescription: {e}")))?;
+            link.SetIconLocation(PCWSTR(exe_wide.as_ptr()), 0)
+                .map_err(|e| ShellError::Com(format!("IShellLinkW::SetIconLocation: {e}")))?;
+
+            let store: IPropertyStore = link
+                .cast()
+                .map_err(|e| ShellError::Com(format!("cast IPropertyStore: {e}")))?;
+            let prop_val = PROPVARIANT::from(app_id);
+            store
+                .SetValue(&PKEY_APP_USER_MODEL_ID, &prop_val)
+                .map_err(|e| ShellError::Com(format!("IPropertyStore::SetValue: {e}")))?;
+            store
+                .Commit()
+                .map_err(|e| ShellError::Com(format!("IPropertyStore::Commit: {e}")))?;
+
+            let persist: IPersistFile = link
+                .cast()
+                .map_err(|e| ShellError::Com(format!("cast IPersistFile: {e}")))?;
+            persist
+                .Save(PCWSTR(shortcut_wide.as_ptr()), true)
+                .map_err(|e| ShellError::Com(format!("IPersistFile::Save: {e}")))?;
+
+            Ok(())
+        })();
+
+        if should_uninit {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+#[cfg(not(windows))]
+pub fn ensure_windows_notification_registration(
+    _app_id: &str,
+    _display_name: &str,
+    _exe_path: &Path,
+) -> Result<(), ShellError> {
+    Ok(())
 }
 
 #[cfg(windows)]

@@ -42,6 +42,8 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub auto_accept: bool,
     #[serde(default = "default_true")]
+    pub notify_on_receive: bool,
+    #[serde(default = "default_true")]
     pub clipboard_sync_enabled: bool,
     #[serde(default)]
     pub default_target_device_id: Option<String>,
@@ -57,6 +59,7 @@ impl Default for AppConfig {
             port: default_port(),
             save_dir: default_save_dir(),
             auto_accept: true,
+            notify_on_receive: true,
             clipboard_sync_enabled: true,
             default_target_device_id: None,
             trusted_peers: Vec::new(),
@@ -408,5 +411,15 @@ mod tests {
             mgr.resolve_default_target(&["peer-2".to_string(), "peer-3".to_string()]),
             TargetResolution::Target("peer-3".to_string())
         );
+    }
+
+    #[test]
+    fn test_notify_on_receive_defaults_true_for_legacy_config() {
+        let dir = tempdir().expect("tempdir");
+        let legacy_json = r#"{"device_id":"dev-legacy","alias":"OldPC","port":53327,"auto_accept":true,"clipboard_sync_enabled":true,"trusted_peers":[]}"#;
+        fs::write(dir.path().join(CONFIG_FILE_NAME), legacy_json).expect("write legacy config");
+
+        let mgr = ConfigManager::load_or_init(dir.path().to_path_buf()).expect("load legacy");
+        assert!(mgr.config().notify_on_receive);
     }
 }
