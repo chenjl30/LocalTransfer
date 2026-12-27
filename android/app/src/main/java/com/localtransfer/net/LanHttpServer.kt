@@ -22,9 +22,11 @@ import com.localtransfer.storage.TransferNotFoundException
 import com.localtransfer.storage.TransferStore
 import com.localtransfer.storage.TrustedPeer
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.SerialName
@@ -194,15 +196,16 @@ class LanHttpServer(
         _boundPort = socket.localPort
 
         val supervisor = SupervisorJob(scope.coroutineContext[Job])
-        supervisor.invokeOnCompletion {
-            try {
-                socket.close()
-            } catch (_: Exception) {
-                // Best-effort close on scope cancellation
-            }
-        }
         val acceptScope = CoroutineScope(scope.coroutineContext + supervisor + Dispatchers.IO)
         serverJob = supervisor
+
+        acceptScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                runCatching { socket.close() }
+            }
+        }
 
         acceptScope.launch {
             while (isActive && !socket.isClosed) {

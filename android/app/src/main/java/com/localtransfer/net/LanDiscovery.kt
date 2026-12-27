@@ -4,9 +4,11 @@ import com.localtransfer.protocol.DiscoveryBeacon
 import com.localtransfer.protocol.ProtocolConstants
 import com.localtransfer.protocol.ProtocolJson
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -161,11 +163,16 @@ class LanDiscovery(
         socket = sock
 
         val supervisor = SupervisorJob(scope.coroutineContext[Job])
-        supervisor.invokeOnCompletion {
-            runCatching { sock.close() }
-        }
         val discoveryScope = CoroutineScope(scope.coroutineContext + supervisor + Dispatchers.IO)
         discoveryJob = supervisor
+
+        discoveryScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                runCatching { sock.close() }
+            }
+        }
 
         val beaconBytes = ProtocolJson.encodeToString(selfBeacon).toByteArray(Charsets.UTF_8)
 
