@@ -108,6 +108,7 @@ class TlsIdentity(
     fun createPinnedOkHttpClient(expectedServerFingerprint: String?): OkHttpClient {
         val (sslContext, trustManager) = createClientSslContext(expectedServerFingerprint)
         return OkHttpClient.Builder()
+            .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
             .sslSocketFactory(sslContext.socketFactory, trustManager)
             .hostnameVerifier(HostnameVerifier { _, _ -> true })
             .proxy(Proxy.NO_PROXY)

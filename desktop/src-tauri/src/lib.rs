@@ -1483,6 +1483,42 @@ fn current_platform() -> &'static str {
     }
 }
 
+fn trigger_headless_clipboard_push(app: &tauri::AppHandle) {
+    let ah = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(st_ref) = ah.try_state::<Arc<AppState>>() else {
+            return;
+        };
+        let st = Arc::clone(st_ref.inner());
+        match tokio::task::spawn_blocking(read_system_clipboard).await {
+            Ok(Ok(Some((payload, hash)))) => {
+                match push_clipboard_payload(&ah, &st, payload, hash).await {
+                    Ok(n) if n > 0 => notify_user(
+                        &ah,
+                        "剪贴板已发送",
+                        &format!("已同步至 {n} 台在线设备"),
+                    ),
+                    Ok(_) => notify_user(
+                        &ah,
+                        "剪贴板未发送",
+                        "当前没有开启剪贴板同步的在线受信设备",
+                    ),
+                    Err(e) => notify_user(&ah, "剪贴板发送失败", &e),
+                }
+            }
+            Ok(Ok(None)) => {
+                notify_user(&ah, "剪贴板为空", "当前剪贴板没有可发送的内容");
+            }
+            Ok(Err(e)) => {
+                notify_user(&ah, "读取剪贴板失败", &e.to_string());
+            }
+            Err(e) => {
+                notify_user(&ah, "读取剪贴板失败", &e.to_string());
+            }
+        }
+    });
+}
+
 // ============================================================================
 // Tauri v2 Application Entry Point
 // ============================================================================
@@ -1502,7 +1538,7 @@ pub fn run() {
                     if event.state() == ShortcutState::Pressed
                         && shortcut.matches(Modifiers::CONTROL | Modifiers::ALT, Code::KeyS)
                     {
-                        open_or_focus_window(app);
+                        trigger_headless_clipboard_push(app);
                     }
                 })
                 .build(),
@@ -1618,38 +1654,7 @@ pub fn run() {
                 })
                 .on_menu_event(move |app_handle, event| match event.id().as_ref() {
                     "open" => open_or_focus_window(app_handle),
-                    "send_clipboard" => {
-                        let ah = app_handle.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let st = Arc::clone(ah.state::<Arc<AppState>>().inner());
-                            match tokio::task::spawn_blocking(read_system_clipboard).await {
-                                Ok(Ok(Some((payload, hash)))) => {
-                                    match push_clipboard_payload(&ah, &st, payload, hash).await {
-                                        Ok(n) if n > 0 => notify_user(
-                                            &ah,
-                                            "剪贴板已发送",
-                                            &format!("已同步至 {n} 台在线设备"),
-                                        ),
-                                        Ok(_) => notify_user(
-                                            &ah,
-                                            "剪贴板未发送",
-                                            "当前没有开启剪贴板同步的在线受信设备",
-                                        ),
-                                        Err(e) => notify_user(&ah, "剪贴板发送失败", &e),
-                                    }
-                                }
-                                Ok(Ok(None)) => {
-                                    notify_user(&ah, "剪贴板为空", "当前剪贴板没有可发送的内容");
-                                }
-                                Ok(Err(e)) => {
-                                    notify_user(&ah, "读取剪贴板失败", &e.to_string());
-                                }
-                                Err(e) => {
-                                    notify_user(&ah, "读取剪贴板失败", &e.to_string());
-                                }
-                            }
-                        });
-                    }
+                    "send_clipboard" => trigger_headless_clipboard_push(app_handle),
                     "toggle_clipboard" => {
                         let st = app_handle.state::<Arc<AppState>>();
                         let next_enabled = {

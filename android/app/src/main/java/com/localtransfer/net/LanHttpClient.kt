@@ -16,20 +16,23 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -37,6 +40,8 @@ import java.io.RandomAccessFile
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Pure-JVM random-access data source for chunked file transfers.
@@ -544,33 +549,61 @@ class LanHttpClient(private val identity: TlsIdentity) {
     }
 
     private suspend fun executeCancellable(client: OkHttpClient, request: Request): HttpResponse =
-        withContext(Dispatchers.IO) {
+        suspendCancellableCoroutine { cont ->
             val call = client.newCall(request)
-            val handle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-                if (cause != null) {
-                    call.cancel()
-                }
+            cont.invokeOnCancellation {
+                runCatching { call.cancel() }
             }
-            try {
-                call.execute().use { response ->
-                    val bodyText = try {
-                        response.body?.string().orEmpty()
-                    } catch (e: IOException) {
-                        if (response.isSuccessful) throw e else ""
+            if (!cont.isActive) {
+                return@suspendCancellableCoroutine
+            }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive && !call.isCanceled()) {
+                        cont.resumeWithException(
+                            ClientException.NetworkException("HTTP request failed: ${e.message}", e)
+                        )
                     }
-                    HttpResponse(
-                        code = response.code,
-                        isSuccessful = response.isSuccessful,
-                        body = bodyText
-                    )
                 }
-            } catch (e: IOException) {
-                coroutineContext.ensureActive()
-                throw ClientException.NetworkException("HTTP request failed: ${e.message}", e)
-            } finally {
-                handle?.dispose()
-            }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (!cont.isActive) {
+                        runCatching { response.close() }
+                        return
+                    }
+                    try {
+                        val result = response.use {
+                            HttpResponse(
+                                code = it.code,
+                                isSuccessful = it.isSuccessful,
+                                body = readBodySafely(it)
+                            )
+                        }
+                        if (cont.isActive) {
+                            cont.resume(result)
+                        }
+                    } catch (e: IOException) {
+                        if (cont.isActive && !call.isCanceled()) {
+                            cont.resumeWithException(
+                                ClientException.NetworkException("HTTP request failed: ${e.message}", e)
+                            )
+                        }
+                    } catch (t: Throwable) {
+                        if (cont.isActive) {
+                            cont.resumeWithException(t)
+                        }
+                    }
+                }
+            })
         }
+
+    private fun readBodySafely(response: Response): String {
+        return try {
+            response.body?.string().orEmpty()
+        } catch (e: IOException) {
+            if (response.isSuccessful) throw e else ""
+        }
+    }
 
     companion object {
         const val DEFAULT_CHUNK_CONCURRENCY: Int = 3

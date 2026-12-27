@@ -36,7 +36,7 @@ jobs:
       - name: Install Tauri CLI v2
         uses: taiki-e/install-action@v2
         with:
-          tool: tauri-cli@^2
+          tool: tauri-cli@2
 
       - name: Build Tauri application
         working-directory: desktop/src-tauri

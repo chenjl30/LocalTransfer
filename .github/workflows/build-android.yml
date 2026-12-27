@@ -45,13 +45,14 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           mkdir -p dist
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/release.p12
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            trap 'rm -f android/app/release.p12' EXIT
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > android/app/release.p12
             export ANDROID_KEYSTORE_PATH="${{ github.workspace }}/android/app/release.p12"
             gradle -p android assembleRelease
             cp android/app/build/outputs/apk/release/*.apk dist/LocalTransfer-Android.apk
           else
-            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set; building debug APK"
+            echo "::warning::Android release signing secrets not fully configured; building debug APK"
             gradle -p android assembleDebug
             cp android/app/build/outputs/apk/debug/*.apk dist/LocalTransfer-Android-debug.apk
           fi

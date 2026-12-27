@@ -248,6 +248,11 @@ class LanHttpServer(
             try {
                 socket.tcpNoDelay = true
                 socket.soTimeout = SOCKET_READ_TIMEOUT_MS
+                runCatching {
+                    val params = socket.sslParameters
+                    params.applicationProtocols = arrayOf("http/1.1")
+                    socket.sslParameters = params
+                }
 
                 val input = BufferedInputStream(socket.inputStream, IO_BUFFER_SIZE)
                 val output = BufferedOutputStream(socket.outputStream, IO_BUFFER_SIZE)

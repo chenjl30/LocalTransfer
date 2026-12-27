@@ -95,6 +95,7 @@ import com.localtransfer.LocalTransferApp
 import com.localtransfer.TransferDirection
 import com.localtransfer.TransferUiItem
 import com.localtransfer.clipboard.ClipboardHistoryItem
+import com.localtransfer.clipboard.ClipboardSyncManager
 import com.localtransfer.net.DiscoveredPeer
 import com.localtransfer.protocol.ProtocolConstants
 import com.localtransfer.protocol.TransferState
