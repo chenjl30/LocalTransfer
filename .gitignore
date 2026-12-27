@@ -1,6 +1,8 @@
-# Existing workspace folders (keep untouched & untracked)
+# Existing & deployed local runtime folders (keep untouched & untracked)
 LocalSend-Windows/
 LocalSend-Android/
+LocalTransfer-Windows/
+LocalTransfer-Android/
 transfer-data/
 .superpowers/
 
