@@ -42,11 +42,14 @@ import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.BufferedReader
 import java.io.File
+import java.io.InputStreamReader
 import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SSLSocket
 
 class LanE2eTest {
 
@@ -601,6 +604,40 @@ class LanE2eTest {
             assertNotNull("Expected ServerEvent.ClipboardReceived", received)
             assertEquals(event, received?.event)
             assertEquals(CLIENT_ALIAS, received?.peerAlias)
+        }
+    }
+
+    @Test
+    fun testChunkedBodyOverflowRejectedWith413() = runBlocking {
+        startHarness().use { harness ->
+            harness.pairClient()
+
+            val (sslContext, _) = harness.clientIdentity.createClientSslContext(harness.serverFp)
+            (sslContext.socketFactory.createSocket("127.0.0.1", harness.port) as SSLSocket).use { socket ->
+                socket.soTimeout = 5_000
+                socket.startHandshake()
+
+                val craftedRequest = buildString {
+                    append("POST /api/v1/transfers/init HTTP/1.1\r\n")
+                    append("Host: 127.0.0.1:${harness.port}\r\n")
+                    append("Transfer-Encoding: chunked\r\n")
+                    append("Content-Type: application/json\r\n")
+                    append("\r\n")
+                    append("1\r\n")
+                    append("a\r\n")
+                    append("7fffffffffffffff\r\n")
+                }
+                socket.outputStream.write(craftedRequest.toByteArray(Charsets.ISO_8859_1))
+                socket.outputStream.flush()
+
+                val statusLine = BufferedReader(InputStreamReader(socket.inputStream, Charsets.ISO_8859_1))
+                    .readLine()
+                assertNotNull("Expected HTTP status line from server", statusLine)
+                assertTrue(
+                    "Expected HTTP 413 Payload Too Large for overflowing chunk size, got: $statusLine",
+                    statusLine?.startsWith("HTTP/1.1 413 ") == true
+                )
+            }
         }
     }
 

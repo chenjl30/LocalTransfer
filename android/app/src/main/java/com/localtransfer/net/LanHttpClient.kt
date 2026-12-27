@@ -30,7 +30,6 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -91,6 +90,18 @@ sealed class ClientException(message: String, cause: Throwable? = null) : Except
 
 class LanHttpClient(private val identity: TlsIdentity) {
 
+    private data class HttpResponse(
+        val code: Int,
+        val isSuccessful: Boolean,
+        val body: String
+    )
+
+    private data class FileMeta(
+        val fileName: String,
+        val fileSize: Long,
+        val quickFp: String
+    )
+
     suspend fun pair(host: String, port: Int, req: PairRequest): PairResponse {
         val client = buildClient(expectedServerFp = null)
         try {
@@ -101,16 +112,14 @@ class LanHttpClient(private val identity: TlsIdentity) {
                 .post(body)
                 .build()
 
-            executeCancellable(client, request).use { response ->
-                val respText = readBodySafely(response)
-                if (!response.isSuccessful) {
-                    throw ClientException.HttpStatusException(response.code, respText)
-                }
-                return try {
-                    ProtocolJson.decodeFromString<PairResponse>(respText)
-                } catch (e: SerializationException) {
-                    throw ClientException.NetworkException("Invalid pair response JSON: ${e.message}", e)
-                }
+            val response = executeCancellable(client, request)
+            if (!response.isSuccessful) {
+                throw ClientException.HttpStatusException(response.code, response.body)
+            }
+            return try {
+                ProtocolJson.decodeFromString<PairResponse>(response.body)
+            } catch (e: SerializationException) {
+                throw ClientException.NetworkException("Invalid pair response JSON: ${e.message}", e)
             }
         } finally {
             closeClient(client)
@@ -130,20 +139,27 @@ class LanHttpClient(private val identity: TlsIdentity) {
             throw ClientException.CancelledException()
         }
 
-        if (!file.isFile) {
-            throw ClientException.NetworkException("File does not exist or is not a regular file: ${file.absolutePath}")
+        val fileMeta = withContext(Dispatchers.IO) {
+            if (!file.isFile) {
+                throw ClientException.NetworkException(
+                    "File does not exist or is not a regular file: ${file.absolutePath}"
+                )
+            }
+            val name = file.name.ifEmpty {
+                throw ClientException.NetworkException("File has empty name: ${file.absolutePath}")
+            }
+            val size = file.length()
+            val fp = try {
+                TransferHashing.computeQuickFingerprint(file)
+            } catch (e: IOException) {
+                throw ClientException.NetworkException("Failed to fingerprint file: ${e.message}", e)
+            }
+            FileMeta(fileName = name, fileSize = size, quickFp = fp)
         }
 
-        val fileName = file.name.ifEmpty {
-            throw ClientException.NetworkException("File has empty name: ${file.absolutePath}")
-        }
-        val fileSize = file.length()
-        val quickFp = try {
-            withContext(Dispatchers.IO) { TransferHashing.computeQuickFingerprint(file) }
-        } catch (e: IOException) {
-            throw ClientException.NetworkException("Failed to fingerprint file: ${e.message}", e)
-        }
-        val transferId = TransferHashing.computeTransferId(fileName, fileSize, quickFp)
+        val fileName = fileMeta.fileName
+        val fileSize = fileMeta.fileSize
+        val transferId = TransferHashing.computeTransferId(fileName, fileSize, fileMeta.quickFp)
         val normalizedRel = if (relativePath.isBlank()) fileName else relativePath.replace('\\', '/')
         val totalChunks = if (fileSize == 0L) {
             0L
@@ -169,16 +185,14 @@ class LanHttpClient(private val identity: TlsIdentity) {
                 .post(ProtocolJson.encodeToString(initReq).toRequestBody(JSON_MEDIA_TYPE))
                 .build()
 
-            val initResp: TransferInitResponse = executeCancellable(client, initHttpReq).use { response ->
-                val respText = readBodySafely(response)
-                if (!response.isSuccessful) {
-                    throw ClientException.HttpStatusException(response.code, respText)
-                }
-                try {
-                    ProtocolJson.decodeFromString<TransferInitResponse>(respText)
-                } catch (e: SerializationException) {
-                    throw ClientException.NetworkException("Invalid init response JSON: ${e.message}", e)
-                }
+            val initHttpResp = executeCancellable(client, initHttpReq)
+            if (!initHttpResp.isSuccessful) {
+                throw ClientException.HttpStatusException(initHttpResp.code, initHttpResp.body)
+            }
+            val initResp: TransferInitResponse = try {
+                ProtocolJson.decodeFromString<TransferInitResponse>(initHttpResp.body)
+            } catch (e: SerializationException) {
+                throw ClientException.NetworkException("Invalid init response JSON: ${e.message}", e)
             }
 
             if (!initResp.accepted) {
@@ -249,74 +263,79 @@ class LanHttpClient(private val identity: TlsIdentity) {
                                 break
                             }
 
-                            val job = uploadScope.launch(Dispatchers.IO) {
-                                try {
-                                    if (!control.awaitIfPaused()) {
-                                        uploadsJob.cancel(CancellationException("Transfer cancelled"))
-                                        return@launch
-                                    }
+                            val job = try {
+                                uploadScope.launch(Dispatchers.IO) {
+                                    try {
+                                        if (!control.awaitIfPaused()) {
+                                            uploadsJob.cancel(CancellationException("Transfer cancelled"))
+                                            return@launch
+                                        }
 
-                                    val offset = chunkIndex * ProtocolConstants.CHUNK_SIZE
-                                    val chunkLen = minOf(fileSize - offset, ProtocolConstants.CHUNK_SIZE).toInt()
-                                    val chunkData = readChunkBytes(file, offset, chunkLen)
-                                    val chunkSha256 = TransferHashing.sha256Hex(chunkData)
+                                        val offset = chunkIndex * ProtocolConstants.CHUNK_SIZE
+                                        val chunkLen = minOf(fileSize - offset, ProtocolConstants.CHUNK_SIZE).toInt()
+                                        val chunkData = readChunkBytes(file, offset, chunkLen)
+                                        val chunkSha256 = TransferHashing.sha256Hex(chunkData)
 
-                                    if (!control.awaitIfPaused()) {
-                                        uploadsJob.cancel(CancellationException("Transfer cancelled"))
-                                        return@launch
-                                    }
+                                        if (!control.awaitIfPaused()) {
+                                            uploadsJob.cancel(CancellationException("Transfer cancelled"))
+                                            return@launch
+                                        }
 
-                                    val chunkReq = Request.Builder()
-                                        .url("$base/api/v1/transfers/$transferId/chunks/$chunkIndex")
-                                        .header("X-Chunk-Sha256", chunkSha256)
-                                        .put(chunkData.toRequestBody(OCTET_STREAM_MEDIA_TYPE))
-                                        .build()
+                                        val chunkReq = Request.Builder()
+                                            .url("$base/api/v1/transfers/$transferId/chunks/$chunkIndex")
+                                            .header("X-Chunk-Sha256", chunkSha256)
+                                            .put(chunkData.toRequestBody(OCTET_STREAM_MEDIA_TYPE))
+                                            .build()
 
-                                    executeCancellable(client, chunkReq).use { response ->
-                                        if (!response.isSuccessful) {
-                                            val errBody = readBodySafely(response)
-                                            val err = ClientException.HttpStatusException(response.code, errBody)
+                                        val chunkResp = executeCancellable(client, chunkReq)
+                                        if (!chunkResp.isSuccessful) {
+                                            val err = ClientException.HttpStatusException(
+                                                chunkResp.code,
+                                                chunkResp.body
+                                            )
                                             firstError.compareAndSet(null, err)
                                             uploadsJob.cancel(CancellationException("Chunk upload failed"))
                                             return@launch
                                         }
-                                    }
 
-                                    val updatedSent = bytesSent.addAndGet(chunkLen.toLong()).coerceAtMost(fileSize)
-                                    onProgress(
-                                        SendProgress(
-                                            transferId = transferId,
-                                            fileName = fileName,
-                                            bytesSent = updatedSent,
-                                            totalBytes = fileSize,
-                                            state = TransferState.ACTIVE
-                                        )
-                                    )
-                                    if (control.isCancelled()) {
-                                        uploadsJob.cancel(CancellationException("Transfer cancelled"))
-                                    }
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (e: ClientException) {
-                                    if (!control.isCancelled()) {
-                                        firstError.compareAndSet(null, e)
-                                        uploadsJob.cancel(CancellationException("Chunk upload failed"))
-                                    }
-                                } catch (e: IOException) {
-                                    if (!control.isCancelled()) {
-                                        firstError.compareAndSet(
-                                            null,
-                                            ClientException.NetworkException(
-                                                "Chunk $chunkIndex failed: ${e.message}",
-                                                e
+                                        val updatedSent = bytesSent.addAndGet(chunkLen.toLong()).coerceAtMost(fileSize)
+                                        onProgress(
+                                            SendProgress(
+                                                transferId = transferId,
+                                                fileName = fileName,
+                                                bytesSent = updatedSent,
+                                                totalBytes = fileSize,
+                                                state = TransferState.ACTIVE
                                             )
                                         )
-                                        uploadsJob.cancel(CancellationException("Chunk I/O error"))
+                                        if (control.isCancelled()) {
+                                            uploadsJob.cancel(CancellationException("Transfer cancelled"))
+                                        }
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: ClientException) {
+                                        if (!control.isCancelled()) {
+                                            firstError.compareAndSet(null, e)
+                                            uploadsJob.cancel(CancellationException("Chunk upload failed"))
+                                        }
+                                    } catch (e: IOException) {
+                                        if (!control.isCancelled()) {
+                                            firstError.compareAndSet(
+                                                null,
+                                                ClientException.NetworkException(
+                                                    "Chunk $chunkIndex failed: ${e.message}",
+                                                    e
+                                                )
+                                            )
+                                            uploadsJob.cancel(CancellationException("Chunk I/O error"))
+                                        }
                                     }
-                                } finally {
-                                    semaphore.release()
                                 }
+                            } catch (t: Throwable) {
+                                semaphore.release()
+                                throw t
                             }
+                            job.invokeOnCompletion { semaphore.release() }
                             launchedJobs.add(job)
                         }
 
@@ -383,11 +402,9 @@ class LanHttpClient(private val identity: TlsIdentity) {
                 .post(ProtocolJson.encodeToString(completeReq).toRequestBody(JSON_MEDIA_TYPE))
                 .build()
 
-            executeCancellable(client, completeHttpReq).use { response ->
-                if (!response.isSuccessful) {
-                    val errBody = readBodySafely(response)
-                    throw ClientException.HttpStatusException(response.code, errBody)
-                }
+            val completeResp = executeCancellable(client, completeHttpReq)
+            if (!completeResp.isSuccessful) {
+                throw ClientException.HttpStatusException(completeResp.code, completeResp.body)
             }
 
             onProgress(
@@ -421,11 +438,9 @@ class LanHttpClient(private val identity: TlsIdentity) {
                 .post(body)
                 .build()
 
-            executeCancellable(client, request).use { response ->
-                if (!response.isSuccessful) {
-                    val errBody = readBodySafely(response)
-                    throw ClientException.HttpStatusException(response.code, errBody)
-                }
+            val response = executeCancellable(client, request)
+            if (!response.isSuccessful) {
+                throw ClientException.HttpStatusException(response.code, response.body)
             }
         } finally {
             closeClient(client)
@@ -454,7 +469,7 @@ class LanHttpClient(private val identity: TlsIdentity) {
         }
     }
 
-    private suspend fun executeCancellable(client: OkHttpClient, request: Request): Response =
+    private suspend fun executeCancellable(client: OkHttpClient, request: Request): HttpResponse =
         withContext(Dispatchers.IO) {
             val call = client.newCall(request)
             val handle = coroutineContext[Job]?.invokeOnCompletion { cause ->
@@ -463,7 +478,18 @@ class LanHttpClient(private val identity: TlsIdentity) {
                 }
             }
             try {
-                call.execute()
+                call.execute().use { response ->
+                    val bodyText = try {
+                        response.body?.string().orEmpty()
+                    } catch (e: IOException) {
+                        if (response.isSuccessful) throw e else ""
+                    }
+                    HttpResponse(
+                        code = response.code,
+                        isSuccessful = response.isSuccessful,
+                        body = bodyText
+                    )
+                }
             } catch (e: IOException) {
                 coroutineContext.ensureActive()
                 throw ClientException.NetworkException("HTTP request failed: ${e.message}", e)
@@ -471,14 +497,6 @@ class LanHttpClient(private val identity: TlsIdentity) {
                 handle?.dispose()
             }
         }
-
-    private fun readBodySafely(response: Response): String {
-        return try {
-            response.body?.string().orEmpty()
-        } catch (_: IOException) {
-            ""
-        }
-    }
 
     private fun readChunkBytes(file: File, offset: Long, length: Int): ByteArray {
         val buf = ByteArray(length)

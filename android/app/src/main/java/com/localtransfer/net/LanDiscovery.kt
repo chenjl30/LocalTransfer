@@ -6,6 +6,7 @@ import com.localtransfer.protocol.ProtocolJson
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -147,7 +148,7 @@ class LanDiscovery(
 
     @Volatile
     private var socket: DatagramSocket? = null
-    private var jobs: List<Job> = emptyList()
+    private var discoveryJob: Job? = null
 
     fun start(scope: CoroutineScope) = synchronized(lifecycleLock) {
         stopLocked()
@@ -159,9 +160,16 @@ class LanDiscovery(
         }
         socket = sock
 
+        val supervisor = SupervisorJob(scope.coroutineContext[Job])
+        supervisor.invokeOnCompletion {
+            runCatching { sock.close() }
+        }
+        val discoveryScope = CoroutineScope(scope.coroutineContext + supervisor + Dispatchers.IO)
+        discoveryJob = supervisor
+
         val beaconBytes = ProtocolJson.encodeToString(selfBeacon).toByteArray(Charsets.UTF_8)
 
-        val recvJob = scope.launch(Dispatchers.IO) {
+        discoveryScope.launch {
             val buf = ByteArray(MAX_UDP_PACKET_BYTES)
             while (isActive && !sock.isClosed) {
                 val packet = DatagramPacket(buf, buf.size)
@@ -188,7 +196,7 @@ class LanDiscovery(
         }
 
         val targetPort = if (listenPort == 0) sock.localPort else listenPort
-        val sendJob = scope.launch(Dispatchers.IO) {
+        discoveryScope.launch {
             while (isActive && !sock.isClosed) {
                 val targets = collectBroadcastTargets()
                 for (target in targets) {
@@ -204,7 +212,7 @@ class LanDiscovery(
             }
         }
 
-        val expiryJob = scope.launch(Dispatchers.IO) {
+        discoveryScope.launch {
             while (isActive && !sock.isClosed) {
                 delay(EXPIRY_TICK_MS)
                 if (registry.expireStale()) {
@@ -212,8 +220,6 @@ class LanDiscovery(
                 }
             }
         }
-
-        jobs = listOf(recvJob, sendJob, expiryJob)
     }
 
     fun onlinePeers(): List<DiscoveredPeer> = registry.onlinePeers()
@@ -228,18 +234,13 @@ class LanDiscovery(
     }
 
     private fun stopLocked() {
-        val currentJobs = jobs
-        jobs = emptyList()
-        for (job in currentJobs) {
-            job.cancel()
-        }
+        val job = discoveryJob
+        discoveryJob = null
+        job?.cancel()
+
         val currentSocket = socket
         socket = null
-        try {
-            currentSocket?.close()
-        } catch (_: Exception) {
-            // Best-effort socket close
-        }
+        runCatching { currentSocket?.close() }
     }
 
     private fun collectBroadcastTargets(): List<InetAddress> {

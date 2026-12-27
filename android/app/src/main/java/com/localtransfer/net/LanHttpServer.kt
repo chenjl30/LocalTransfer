@@ -759,7 +759,8 @@ class LanHttpServer(
                 return out.toByteArray()
             }
 
-            if (totalRead + chunkSize > maxBodyBytes.toLong()) {
+            val remainingCapacity = maxBodyBytes.toLong() - totalRead
+            if (chunkSize > remainingCapacity) {
                 throw HttpError(
                     413,
                     "Payload Too Large",
