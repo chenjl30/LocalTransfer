@@ -612,9 +612,7 @@ private fun PairedDevicesCard(
     val onlineMap = onlinePeers.associateBy { it.deviceId }
 
     Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .then(if (onOpenFolder != null) Modifier.clickable(onClick = onOpenFolder) else Modifier),
+        modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
@@ -866,10 +864,11 @@ private fun TransferItemCard(
                 }
             }
 
-            if (!item.savedPath.isNullOrBlank()) {
-                val displayDir = remember(item.savedPath) {
-                    val file = File(item.savedPath)
-                    FolderPathHelper.resolveContainingDirPath(item.savedPath, isKnownDirectory = file.isDirectory)
+            val savedPath = item.savedPath
+            if (!savedPath.isNullOrBlank()) {
+                val displayDir = remember(savedPath) {
+                    val file = File(savedPath)
+                    FolderPathHelper.resolveContainingDirPath(savedPath, isKnownDirectory = file.isDirectory)
                 }
                 Text(
                     text = "目录：$displayDir",
@@ -902,9 +901,7 @@ private fun ClipboardHistoryCard(
         "已发送到 ${item.peerAlias}"
     }
     Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .then(if (onOpenFolder != null) Modifier.clickable(onClick = onOpenFolder) else Modifier),
+        modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
     ) {
         Row(
